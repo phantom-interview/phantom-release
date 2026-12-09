@@ -129,6 +129,9 @@ jobs:
             [ -n "${PRIVATE_TOKEN:-}" ] || fail "PRIVATE_REPO_TOKEN is not configured."
             REF="$(printf '%s' "${INPUT_SOURCE_REF:-}" | tr -d '[:space:]')"
             if [ -z "$REF" ] || [ "$REF" = "null" ] || [ "$REF" = "undefined" ]; then
+              if ! GH_TOKEN="$PRIVATE_TOKEN" gh api "repos/$PRIVATE_REPOSITORY" >/dev/null 2>&1; then
+                fail "PRIVATE_REPO_TOKEN cannot read ${PRIVATE_REPOSITORY}. Create a token with Contents: Read (or classic repo scope) and add it as the repository secret."
+              fi
               REF="$(GH_TOKEN="$PRIVATE_TOKEN" gh api "repos/$PRIVATE_REPOSITORY" --jq '.default_branch' 2>/dev/null | tr -d '[:space:]' || true)"
             fi
             REF="${REF:-$PRIVATE_SOURCE_REF_FALLBACK}"
