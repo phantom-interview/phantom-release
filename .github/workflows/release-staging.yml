@@ -1,0 +1,836 @@
+name: Release staging (v2)
+
+# Publishes an immutable Windows x64 build to the private Cloudflare R2 staging bucket and moves
+# v2/latest.json last. There is no GitHub Release in this path: R2 + the manifest are the runtime
+# contract.
+#
+# Triggers
+#   push to v2              auto-advances the staging pre-release from the current manifest
+#   tag v2-staging-X.Y.Z    takes the version from the tag (pre-release allowed)
+#   workflow_dispatch       takes the required `version` input
+#
+# macOS and Android are deliberately disabled placeholders at the bottom of this file.
+
+on:
+  push:
+    branches:
+      - v2
+    tags:
+      - "v2-staging-*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer to publish, for example 1.5.0-rc.1."
+        required: true
+        type: string
+      source_ref:
+        description: "Branch, tag, or commit SHA in phantom-interview/phantom-windows-app. Empty = the repository default branch."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# Publishing is a read-modify-write of v2/latest.json, so two staging runs must never overlap.
+# cancel-in-progress stays false: cancelling mid-publish can leave a visible partial release.
+concurrency:
+  group: release-staging
+  cancel-in-progress: false
+
+env:
+  CHANNEL: staging
+  PRIVATE_REPOSITORY: phantom-interview/phantom-windows-app
+  PRIVATE_SOURCE_REF_FALLBACK: main
+  EXPECTED_BUCKET: phantom-release-staging
+  MANIFEST_KEY: v2/latest.json
+  AWS_DEFAULT_REGION: auto
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_PAGER: ""
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # Plan: resolve one version, one source commit, and one immutable key set. The plan is uploaded
+  # as an artifact so "Re-run failed jobs" reuses the same version instead of minting another one.
+  # ---------------------------------------------------------------------------------------------
+  plan:
+    name: Plan staging release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - name: Look for a plan pinned by an earlier attempt
+        id: existing
+        if: ${{ github.run_attempt > 1 }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/existing-plan
+
+      - name: Check out the release repo for tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Resolve version, source ref, and immutable keys
+        id: plan
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          # SemVer 2.0.0 without build metadata. Staging may carry a pre-release suffix; the core
+          # numbers have no leading zeros.
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          valid_semver() {
+            [[ "$1" =~ $SEMVER_RE ]]
+          }
+
+          asset_key() {
+            printf 'v2/windows/%s/Phantom-Windows-x64-%s.zip' "$1" "$1"
+          }
+          sidecar_key() {
+            printf '%s.sha256' "$(asset_key "$1")"
+          }
+
+          # Next staging version derived from the previous one:
+          #   1.5.0-rc.1 -> 1.5.0-rc.2
+          #   1.5.0      -> 1.5.1-rc.1
+          #   1.5.0-beta -> 1.5.0-beta.1
+          bump_version() {
+            local current="$1" base pre prefix num
+            if [[ "$current" =~ ^((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]; then
+              printf '%s.%s.%s-rc.1' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$((BASH_REMATCH[4] + 1))"
+              return 0
+            fi
+            if [[ "$current" =~ ^((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-(.+)$ ]]; then
+              base="${BASH_REMATCH[1]}"
+              pre="${BASH_REMATCH[5]}"
+              if [[ "$pre" =~ ^(.*\.)?([0-9]+)$ ]]; then
+                prefix="${BASH_REMATCH[1]:-}"
+                num="${BASH_REMATCH[2]}"
+                printf '%s-%s%s' "$base" "$prefix" "$((10#$num + 1))"
+                return 0
+              fi
+              printf '%s-%s.1' "$base" "$pre"
+              return 0
+            fi
+            return 1
+          }
+
+          require_r2() {
+            [ -n "${R2_ACCOUNT_ID:-}" ] || fail "R2_ACCOUNT_ID is not configured in the staging environment."
+            [ -n "${R2_BUCKET:-}" ] || fail "R2_BUCKET is not configured in the staging environment."
+            [ -n "${AWS_ACCESS_KEY_ID:-}" ] || fail "R2_ACCESS_KEY_ID is not configured in the staging environment."
+            [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || fail "R2_SECRET_ACCESS_KEY is not configured in the staging environment."
+            [ "$R2_BUCKET" = "$EXPECTED_BUCKET" ] || fail "R2_BUCKET is not the staging bucket. Check the staging environment secrets."
+            R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          }
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          r2_state() {
+            local key="$1" err="$WORK/r2-head.err"
+            if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>"$err"; then
+              printf 'present'
+              return 0
+            fi
+            if grep -qiE '(404|not found|nosuchkey|does not exist)' "$err"; then
+              printf 'missing'
+              return 0
+            fi
+            echo "R2 HEAD failed for ${key}:" >&2
+            cat "$err" >&2
+            return 1
+          }
+
+          read_current_version() {
+            local state tmp
+            state="$(r2_state "$MANIFEST_KEY")" || return 1
+            if [ "$state" = "missing" ]; then
+              return 0
+            fi
+            tmp="$WORK/current-latest.json"
+            aws s3api get-object --bucket "$R2_BUCKET" --key "$MANIFEST_KEY" \
+              --endpoint-url "$R2_ENDPOINT" "$tmp" >/dev/null || return 1
+            jq -r '.platforms.windows.version // .version // empty' "$tmp"
+          }
+
+          # A push to v2 has no explicit version. Advance the staging pre-release from the current
+          # manifest, falling back to the newest staging tag on a brand-new channel. The candidate
+          # is advanced again if an asset already exists, so a failed earlier run cannot wedge the
+          # next push onto a consumed key.
+          auto_version() {
+            local current latest_tag base candidate state_asset state_side
+            require_r2
+
+            if ! current="$(read_current_version)"; then
+              fail "Could not read the current staging manifest from R2."
+            fi
+
+            if [ -n "$current" ]; then
+              valid_semver "$current" || fail "The current staging manifest version '${current}' is not valid SemVer."
+              candidate="$(bump_version "$current")" || fail "Could not advance the current staging version '${current}'."
+              VERSION_SOURCE="auto:manifest"
+            else
+              latest_tag="$(git tag --list 'v2-staging-*' --sort=-version:refname | head -n 1 || true)"
+              if [ -n "$latest_tag" ]; then
+                base="${latest_tag#v2-staging-}"
+                valid_semver "$base" || fail "The newest staging tag '${latest_tag}' does not contain a valid SemVer."
+                candidate="$(bump_version "$base")" || fail "Could not advance the staging tag version '${base}'."
+                VERSION_SOURCE="auto:tag"
+              else
+                candidate="1.0.0-rc.1"
+                VERSION_SOURCE="auto:new-channel"
+              fi
+            fi
+
+            for _ in $(seq 1 50); do
+              state_asset="$(r2_state "$(asset_key "$candidate")")" || fail "Could not check R2 for an existing staging asset."
+              state_side="$(r2_state "$(sidecar_key "$candidate")")" || fail "Could not check R2 for an existing staging sidecar."
+              if [ "$state_asset" = "missing" ] && [ "$state_side" = "missing" ]; then
+                VERSION="$candidate"
+                return 0
+              fi
+              echo "Version ${candidate} is already used in R2; advancing the staging pre-release."
+              candidate="$(bump_version "$candidate")" || fail "Could not advance the staging version after a collision."
+              VERSION_SOURCE="${VERSION_SOURCE}:advanced"
+            done
+
+            fail "Could not find a free staging version after 50 attempts."
+          }
+
+          PLAN="$RUNNER_TEMP/release-plan.json"
+          EXISTING="$RUNNER_TEMP/existing-plan/release-plan.json"
+
+          # A single `git push --follow-tags` can start both the branch and the tag run. The tag
+          # run owns that commit; skipping the branch run avoids publishing two versions (and
+          # avoids a later tag run colliding with an auto-advanced manifest).
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "branch" ] && [ ! -f "$EXISTING" ]; then
+            TAG_AT_HEAD="$(git tag --points-at HEAD 2>/dev/null || true)"
+            if grep -q '^v2-staging-' <<< "$TAG_AT_HEAD"; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              {
+                echo "### Staging release skipped"
+                echo ""
+                echo "HEAD already has a v2-staging-* tag; the tag-triggered run owns this release."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          if [ -f "$EXISTING" ]; then
+            # "Re-run failed jobs" must rebuild/publish the same version, not mint a new one.
+            cp "$EXISTING" "$PLAN"
+            VERSION="$(jq -r '.version // empty' "$PLAN")"
+            VERSION_SOURCE="$(jq -r '.versionSource // "pinned"' "$PLAN")"
+            SOURCE_REF="$(jq -r '.sourceRef // empty' "$PLAN")"
+            SOURCE_SHA="$(jq -r '.sourceSha // empty' "$PLAN")"
+            RELEASE_TAG="$(jq -r '.releaseTag // empty' "$PLAN")"
+            ASSET_NAME="$(jq -r '.assetName // empty' "$PLAN")"
+            ASSET_KEY="$(jq -r '.key // empty' "$PLAN")"
+            SIDECAR_KEY="$(jq -r '.sidecarKey // empty' "$PLAN")"
+            echo "Reusing the plan pinned by an earlier attempt of run ${GITHUB_RUN_ID}."
+          else
+            VERSION=""
+            VERSION_SOURCE=""
+
+            if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+              VERSION="${INPUT_VERSION:-}"
+              [ -n "$VERSION" ] || fail "The version input is required for a manual staging run."
+              valid_semver "$VERSION" || fail "Version '${VERSION}' is not valid SemVer."
+              VERSION_SOURCE="input"
+            elif [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              case "${GITHUB_REF_NAME:-}" in
+                v2-staging-*) VERSION="${GITHUB_REF_NAME#v2-staging-}" ;;
+                *) fail "Unsupported tag '${GITHUB_REF_NAME:-}'. Tags must start with v2-staging-." ;;
+              esac
+              valid_semver "$VERSION" || fail "Tag '${GITHUB_REF_NAME:-}' does not contain a valid SemVer version."
+              VERSION_SOURCE="tag"
+            elif [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "branch" ]; then
+              auto_version
+            else
+              fail "Unsupported trigger: event=${GITHUB_EVENT_NAME:-unknown} ref_type=${GITHUB_REF_TYPE:-unknown}."
+            fi
+
+            RELEASE_TAG=""
+            if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              RELEASE_TAG="${GITHUB_REF_NAME:-}"
+            fi
+
+            # --- source revision -------------------------------------------------------------
+            [ -n "${PRIVATE_TOKEN:-}" ] || fail "PRIVATE_REPO_TOKEN is not configured."
+            REF="${INPUT_SOURCE_REF:-}"
+            if [ -z "$REF" ]; then
+              REF="$(GH_TOKEN="$PRIVATE_TOKEN" gh api "repos/$PRIVATE_REPOSITORY" --jq '.default_branch' 2>/dev/null || true)"
+            fi
+            REF="${REF:-$PRIVATE_SOURCE_REF_FALLBACK}"
+            if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' <<< "$REF"; then
+              fail "source_ref is not a valid branch, tag, or commit SHA."
+            fi
+            if grep -q '\.\.' <<< "$REF"; then
+              fail "source_ref is not a valid branch, tag, or commit SHA."
+            fi
+
+            SOURCE_SHA="$(GH_TOKEN="$PRIVATE_TOKEN" gh api -X GET "repos/$PRIVATE_REPOSITORY/commits" \
+              -f "sha=$REF" -f "per_page=1" --jq '.[0].sha' 2>/dev/null || true)"
+            if ! grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA"; then
+              fail "Could not resolve '${REF}' in ${PRIVATE_REPOSITORY}. Check PRIVATE_REPO_TOKEN and source_ref."
+            fi
+            SOURCE_REF="$REF"
+
+            ASSET_NAME="Phantom-Windows-x64-${VERSION}.zip"
+            ASSET_KEY="$(asset_key "$VERSION")"
+            SIDECAR_KEY="$(sidecar_key "$VERSION")"
+
+            jq -n \
+              --arg channel "$CHANNEL" \
+              --arg version "$VERSION" \
+              --arg versionSource "$VERSION_SOURCE" \
+              --arg sourceRef "$REF" \
+              --arg sourceSha "$SOURCE_SHA" \
+              --arg releaseTag "$RELEASE_TAG" \
+              --arg platform "windows" \
+              --arg assetName "$ASSET_NAME" \
+              --arg key "$ASSET_KEY" \
+              --arg sidecarKey "$SIDECAR_KEY" \
+              '{
+                channel: $channel,
+                version: $version,
+                versionSource: $versionSource,
+                sourceRef: $sourceRef,
+                sourceSha: $sourceSha,
+                releaseTag: $releaseTag,
+                platform: $platform,
+                assetName: $assetName,
+                key: $key,
+                sidecarKey: $sidecarKey
+              }' > "$PLAN"
+          fi
+
+          # Validate the fresh or pinned plan before anything can be built.
+          valid_semver "$VERSION" || fail "The release plan contains an invalid version."
+          [ "$(jq -r '.channel // empty' "$PLAN")" = "$CHANNEL" ] || fail "The release plan is for the wrong channel."
+          [ "$(jq -r '.platform // empty' "$PLAN")" = "windows" ] || fail "The release plan is for the wrong platform."
+          [ -n "$ASSET_NAME" ] || fail "The release plan is missing the asset name."
+          [ "$ASSET_KEY" = "$(asset_key "$VERSION")" ] || fail "The release plan key does not match the asset naming convention."
+          [ "$SIDECAR_KEY" = "$(sidecar_key "$VERSION")" ] || fail "The release plan sidecar key does not match the asset naming convention."
+          [ -n "$SOURCE_REF" ] || fail "The release plan is missing the source ref."
+          grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA" || fail "The release plan contains an invalid source SHA."
+
+          {
+            echo "version=${VERSION}"
+            echo "version_source=${VERSION_SOURCE}"
+            echo "source_ref=${SOURCE_REF}"
+            echo "source_sha=${SOURCE_SHA}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "asset_name=${ASSET_NAME}"
+            echo "key=${ASSET_KEY}"
+            echo "sidecar_key=${SIDECAR_KEY}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Staging release plan"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION} (${VERSION_SOURCE}) |"
+            echo "| Source | ${PRIVATE_REPOSITORY} ${SOURCE_REF} (${SOURCE_SHA}) |"
+            echo "| Asset | ${ASSET_KEY} |"
+            echo "| Manifest | ${MANIFEST_KEY} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pin the release plan for re-runs
+        if: ${{ steps.plan.outputs.skip != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  # ---------------------------------------------------------------------------------------------
+  # Build: no R2 credentials live in this job. The zip and its checksum metadata are handed to
+  # the publish job as a workflow artifact, which also keeps re-runs deterministic.
+  # ---------------------------------------------------------------------------------------------
+  windows:
+    name: Windows x64 build
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip != 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download the release plan
+        uses: actions/download-artifact@v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan
+
+      - name: Read the release plan
+        id: plan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $planPath = Join-Path $env:RUNNER_TEMP "release-plan/release-plan.json"
+          if (-not (Test-Path -LiteralPath $planPath)) {
+            throw "The release plan artifact is missing; the plan job did not finish."
+          }
+          $plan = Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json
+          foreach ($name in @("version", "sourceRef", "sourceSha", "assetName", "key", "sidecarKey")) {
+            if ([string]::IsNullOrWhiteSpace([string]$plan.$name)) {
+              throw "The release plan is missing '$name'."
+            }
+          }
+          if ($plan.channel -ne $env:CHANNEL) {
+            throw "The release plan is for channel '$($plan.channel)', not '$env:CHANNEL'."
+          }
+          @(
+            "version=$($plan.version)"
+            "version_source=$($plan.versionSource)"
+            "source_ref=$($plan.sourceRef)"
+            "source_sha=$($plan.sourceSha)"
+            "release_tag=$($plan.releaseTag)"
+            "asset_name=$($plan.assetName)"
+            "key=$($plan.key)"
+            "sidecar_key=$($plan.sidecarKey)"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Check out the private Windows source (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPOSITORY }}
+          ref: ${{ steps.plan.outputs.source_sha }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish, package, and checksum
+        id: package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          ASSET_NAME: ${{ steps.plan.outputs.asset_name }}
+          KEY: ${{ steps.plan.outputs.key }}
+          SIDECAR_KEY: ${{ steps.plan.outputs.sidecar_key }}
+          SOURCE_REF: ${{ steps.plan.outputs.source_ref }}
+          SOURCE_SHA: ${{ steps.plan.outputs.source_sha }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+          PHANTOM_ENVIRONMENT: Staging
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $project = Join-Path $env:GITHUB_WORKSPACE "SecureOverlay.csproj"
+          if (-not (Test-Path -LiteralPath $project)) {
+            throw "SecureOverlay.csproj was not found at the root of the checked-out source. Update this workflow if the v2 project moved."
+          }
+
+          $actualSha = (git rev-parse HEAD | Out-String).Trim()
+          if ($actualSha -ne $env:SOURCE_SHA) {
+            throw "The checkout resolved to $actualSha, but the release plan pinned $env:SOURCE_SHA."
+          }
+
+          $out = Join-Path $env:RUNNER_TEMP "windows-publish"
+          if (Test-Path -LiteralPath $out) {
+            Remove-Item -LiteralPath $out -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $out | Out-Null
+
+          # The source repository is private; do not print restore/publish output into a workflow
+          # log that may be readable by people who cannot read the source. The private repo's own
+          # CI is the place to debug compile errors.
+          $log = Join-Path $env:RUNNER_TEMP "windows-publish.log"
+          $publishArgs = @(
+            "publish", $project,
+            "-c", "Release",
+            "-r", "win-x64",
+            "--self-contained", "true",
+            "-p:PublishSingleFile=true",
+            "-p:IncludeNativeLibrariesForSelfExtract=true",
+            "-p:EnableCompressionInSingleFile=true",
+            "-p:PhantomProductVersion=$env:VERSION",
+            "-p:PhantomEnvironment=$env:PHANTOM_ENVIRONMENT",
+            "-p:IncludeSourceRevisionInInformationalVersion=false",
+            "-o", $out
+          )
+          & dotnet @publishArgs *> $log
+          $publishExit = $LASTEXITCODE
+          if ($publishExit -ne 0) {
+            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            throw "dotnet publish failed with exit code $publishExit. Output is suppressed because the source repository is private."
+          }
+          Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+
+          if (-not (Get-ChildItem -Path $out -Filter "*.exe" -Recurse -File -ErrorAction SilentlyContinue)) {
+            throw "dotnet publish completed but produced no .exe in $out."
+          }
+
+          # Debug symbols can embed source paths; ship only the runnable output.
+          Get-ChildItem -Path $out -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
+          $zip = Join-Path $env:RUNNER_TEMP $env:ASSET_NAME
+          if (Test-Path -LiteralPath $zip) {
+            Remove-Item -LiteralPath $zip -Force
+          }
+          Compress-Archive -Path (Join-Path $out "*") -DestinationPath $zip -CompressionLevel Optimal
+
+          $sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = (Get-Item -LiteralPath $zip).Length
+
+          $sidecar = "$zip.sha256"
+          $sidecarText = "$sha256  $env:ASSET_NAME`n"
+          [System.IO.File]::WriteAllText(
+            $sidecar,
+            $sidecarText,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          $sidecarSha256 = (Get-FileHash -LiteralPath $sidecar -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sidecarSizeBytes = (Get-Item -LiteralPath $sidecar).Length
+
+          $metadata = [ordered]@{
+            channel = $env:CHANNEL
+            version = $env:VERSION
+            platform = "windows"
+            assetName = $env:ASSET_NAME
+            key = $env:KEY
+            sidecarKey = $env:SIDECAR_KEY
+            sha256 = $sha256
+            sizeBytes = [int64]$sizeBytes
+            sidecarSha256 = $sidecarSha256
+            sidecarSizeBytes = [int64]$sidecarSizeBytes
+            sourceRef = $env:SOURCE_REF
+            sourceSha = $env:SOURCE_SHA
+            releaseTag = $env:RELEASE_TAG
+          }
+          $metadataPath = Join-Path $env:RUNNER_TEMP "windows-release-metadata.json"
+          [System.IO.File]::WriteAllText(
+            $metadataPath,
+            [string]($metadata | ConvertTo-Json -Depth 4),
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          @(
+            "sha256=$sha256"
+            "size=$sizeBytes"
+            "sidecar_sha256=$sidecarSha256"
+            "sidecar_size=$sidecarSizeBytes"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Summarize the Windows build
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          ASSET_NAME: ${{ steps.plan.outputs.asset_name }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          SIZE: ${{ steps.package.outputs.size }}
+        run: |
+          @(
+            "### Windows x64 build"
+            ""
+            "| Field | Value |"
+            "| --- | --- |"
+            "| Version | $env:VERSION |"
+            "| Asset | $env:ASSET_NAME |"
+            "| Size | $env:SIZE bytes |"
+            "| SHA-256 | $env:SHA256 |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload the build for the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            ${{ runner.temp }}/${{ steps.plan.outputs.asset_name }}
+            ${{ runner.temp }}/windows-release-metadata.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # ---------------------------------------------------------------------------------------------
+  # Publish: the only job that writes to R2 (the plan job reads the manifest to auto-version a
+  # push). It re-verifies the build it downloaded, refuses to overwrite immutable keys, uploads
+  # the asset and sidecar, verifies both with HEAD, and writes v2/latest.json last.
+  # ---------------------------------------------------------------------------------------------
+  publish:
+    name: Upload assets and publish manifest
+    needs: [plan, windows]
+    if: ${{ needs.plan.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Check out the release repo for the manifest tool
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the release plan
+        uses: actions/download-artifact@v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Download the Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/release
+
+      - name: Upload the immutable asset, verify it, then publish the manifest
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          PLAN="$RUNNER_TEMP/plan/release-plan.json"
+          META_DIR="$RUNNER_TEMP/release"
+          META="$META_DIR/windows-release-metadata.json"
+
+          [ -f "$PLAN" ] || fail "The release-plan artifact is missing."
+          [ -f "$META" ] || fail "The Windows build metadata artifact is missing."
+
+          CHANNEL_FROM_PLAN="$(jq -r '.channel // empty' "$PLAN")"
+          VERSION="$(jq -r '.version // empty' "$PLAN")"
+          SOURCE_REF="$(jq -r '.sourceRef // empty' "$PLAN")"
+          SOURCE_SHA="$(jq -r '.sourceSha // empty' "$PLAN")"
+          RELEASE_TAG="$(jq -r '.releaseTag // empty' "$PLAN")"
+          ASSET_NAME="$(jq -r '.assetName // empty' "$PLAN")"
+          KEY="$(jq -r '.key // empty' "$PLAN")"
+          SIDECAR_KEY="$(jq -r '.sidecarKey // empty' "$PLAN")"
+
+          [ "$CHANNEL_FROM_PLAN" = "$CHANNEL" ] || fail "The release plan is for channel '${CHANNEL_FROM_PLAN}', not '${CHANNEL}'."
+          case "$KEY" in
+            "v2/windows/${VERSION}/Phantom-Windows-x64-${VERSION}.zip") ;;
+            *) fail "The release plan contains an unexpected asset key." ;;
+          esac
+          [ "$SIDECAR_KEY" = "${KEY}.sha256" ] || fail "The release plan contains an unexpected sidecar key."
+          [ "$ASSET_NAME" = "Phantom-Windows-x64-${VERSION}.zip" ] || fail "The release plan contains an unexpected asset name."
+          grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA" || fail "The release plan contains an invalid source SHA."
+
+          # The build job wrote these values; re-check them against the plan so a mismatched
+          # artifact can never be published under another version's key.
+          [ "$(jq -r '.channel // empty' "$META")" = "$CHANNEL" ] || fail "The build metadata is for the wrong channel."
+          [ "$(jq -r '.version // empty' "$META")" = "$VERSION" ] || fail "The build metadata is for the wrong version."
+          [ "$(jq -r '.platform // empty' "$META")" = "windows" ] || fail "The build metadata is for the wrong platform."
+          [ "$(jq -r '.assetName // empty' "$META")" = "$ASSET_NAME" ] || fail "The build metadata is for the wrong asset."
+          [ "$(jq -r '.key // empty' "$META")" = "$KEY" ] || fail "The build metadata is for the wrong asset key."
+          [ "$(jq -r '.sidecarKey // empty' "$META")" = "$SIDECAR_KEY" ] || fail "The build metadata is for the wrong sidecar key."
+
+          EXPECTED_SHA="$(jq -r '.sha256 // empty' "$META")"
+          EXPECTED_SIZE="$(jq -r '.sizeBytes // empty' "$META")"
+          grep -Eq '^[0-9a-f]{64}$' <<< "$EXPECTED_SHA" || fail "The build metadata has an invalid SHA-256."
+          grep -Eq '^[1-9][0-9]*$' <<< "$EXPECTED_SIZE" || fail "The build metadata has an invalid size."
+
+          [ -n "${R2_ACCOUNT_ID:-}" ] || fail "R2_ACCOUNT_ID is not configured in the staging environment."
+          [ -n "${R2_BUCKET:-}" ] || fail "R2_BUCKET is not configured in the staging environment."
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || fail "R2_ACCESS_KEY_ID is not configured in the staging environment."
+          [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || fail "R2_SECRET_ACCESS_KEY is not configured in the staging environment."
+          [ "$R2_BUCKET" = "$EXPECTED_BUCKET" ] || fail "R2_BUCKET is not the staging bucket. Check the staging environment secrets."
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          if ! grep -q -- '--if-none-match' <<< "$(aws s3api put-object help 2>&1 || true)"; then
+            fail "The AWS CLI on this runner does not support --if-none-match; update the AWS CLI v2 installation."
+          fi
+
+          r2_state() {
+            local key="$1" err="$WORK/r2-head.err"
+            if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>"$err"; then
+              printf 'present'
+              return 0
+            fi
+            if grep -qiE '(404|not found|nosuchkey|does not exist)' "$err"; then
+              printf 'missing'
+              return 0
+            fi
+            echo "R2 HEAD failed for ${key}:" >&2
+            cat "$err" >&2
+            return 1
+          }
+
+          # Immutable keys: never overwrite, even with identical bytes. A failed run that already
+          # uploaded one of these objects consumes the version; publish a new version instead.
+          STATE="$(r2_state "$KEY")" || fail "Could not check whether the asset already exists in R2."
+          [ "$STATE" = "missing" ] || fail "Immutable object already exists: ${KEY}. Refusing to overwrite it; publish a new version."
+          STATE="$(r2_state "$SIDECAR_KEY")" || fail "Could not check whether the sidecar already exists in R2."
+          [ "$STATE" = "missing" ] || fail "Immutable object already exists: ${SIDECAR_KEY}. Refusing to overwrite it; publish a new version."
+
+          ZIP="$META_DIR/$ASSET_NAME"
+          [ -f "$ZIP" ] || fail "The Windows build artifact is missing."
+
+          ACTUAL_SHA="$(sha256sum "$ZIP" | awk '{print $1}')"
+          ACTUAL_SIZE="$(stat -c '%s' "$ZIP")"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || fail "The downloaded asset SHA-256 does not match the build metadata."
+          [ "$ACTUAL_SIZE" = "$EXPECTED_SIZE" ] || fail "The downloaded asset size does not match the build metadata."
+
+          # Generate the manifest before uploading immutable objects: this is where the current
+          # R2 manifest is read, other platforms are preserved, and a channel mismatch or a
+          # downgrade is rejected. The file itself is uploaded only after both objects verify.
+          MANIFEST="$WORK/latest.json"
+          NOTES="Windows x64 build from ${SOURCE_REF} (${SOURCE_SHA:0:12}) for the ${CHANNEL} channel."
+          node scripts/make-manifest.mjs \
+            --channel "$CHANNEL" \
+            --version "$VERSION" \
+            --platform windows \
+            --key "$KEY" \
+            --sha256 "$EXPECTED_SHA" \
+            --size "$EXPECTED_SIZE" \
+            --repo "$PRIVATE_REPOSITORY" \
+            --git-sha "$SOURCE_SHA" \
+            --git-tag "$RELEASE_TAG" \
+            --notes "$NOTES" \
+            --bucket "$R2_BUCKET" \
+            --endpoint "$R2_ENDPOINT" \
+            --manifest-key "$MANIFEST_KEY" \
+            --out "$MANIFEST"
+
+          echo "Uploading ${ASSET_NAME} (${ACTUAL_SIZE} bytes, sha256 ${ACTUAL_SHA})."
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$KEY" \
+            --body "$ZIP" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/zip \
+            --metadata "sha256=${EXPECTED_SHA}" \
+            --if-none-match "*" \
+            >/dev/null; then
+            fail "R2 rejected the conditional asset upload. The object may already exist; immutable keys are never overwritten."
+          fi
+
+          ASSET_HEAD="$(aws s3api head-object --bucket "$R2_BUCKET" --key "$KEY" \
+            --endpoint-url "$R2_ENDPOINT" --output json)"
+          HEAD_SIZE="$(jq -r '.ContentLength // empty' <<<"$ASSET_HEAD")"
+          HEAD_SHA="$(jq -r '.Metadata.sha256 // empty' <<<"$ASSET_HEAD")"
+          [ "$HEAD_SIZE" = "$EXPECTED_SIZE" ] || fail "R2 reports size ${HEAD_SIZE} for the asset; expected ${EXPECTED_SIZE}."
+          [ "$HEAD_SHA" = "$EXPECTED_SHA" ] || fail "R2 reports a different sha256 metadata value for the asset."
+          echo "Verified asset HEAD: size=${HEAD_SIZE} sha256=${HEAD_SHA}"
+
+          SIDECAR_FILE="$WORK/${ASSET_NAME}.sha256"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$ASSET_NAME" > "$SIDECAR_FILE"
+          SIDECAR_SHA="$(sha256sum "$SIDECAR_FILE" | awk '{print $1}')"
+          SIDECAR_SIZE="$(stat -c '%s' "$SIDECAR_FILE")"
+
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$SIDECAR_KEY" \
+            --body "$SIDECAR_FILE" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type text/plain \
+            --metadata "sha256=${SIDECAR_SHA}" \
+            --if-none-match "*" \
+            >/dev/null; then
+            fail "R2 rejected the conditional sidecar upload. The object may already exist; immutable keys are never overwritten."
+          fi
+
+          SIDE_HEAD="$(aws s3api head-object --bucket "$R2_BUCKET" --key "$SIDECAR_KEY" \
+            --endpoint-url "$R2_ENDPOINT" --output json)"
+          SIDE_HEAD_SIZE="$(jq -r '.ContentLength // empty' <<<"$SIDE_HEAD")"
+          SIDE_HEAD_SHA="$(jq -r '.Metadata.sha256 // empty' <<<"$SIDE_HEAD")"
+          [ "$SIDE_HEAD_SIZE" = "$SIDECAR_SIZE" ] || fail "R2 reports the wrong size for the sidecar."
+          [ "$SIDE_HEAD_SHA" = "$SIDECAR_SHA" ] || fail "R2 reports a different sha256 metadata value for the sidecar."
+
+          DOWNLOADED_SIDECAR="$WORK/downloaded.sha256"
+          aws s3api get-object --bucket "$R2_BUCKET" --key "$SIDECAR_KEY" \
+            --endpoint-url "$R2_ENDPOINT" "$DOWNLOADED_SIDECAR" >/dev/null
+          cmp -s "$SIDECAR_FILE" "$DOWNLOADED_SIDECAR" || fail "The uploaded sidecar does not match the expected checksum file."
+          echo "Verified sidecar HEAD and contents."
+
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$MANIFEST_KEY" \
+            --body "$MANIFEST" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/json \
+            --cache-control "no-store" \
+            >/dev/null; then
+            fail "Could not upload ${MANIFEST_KEY}."
+          fi
+
+          UPLOADED_MANIFEST="$WORK/uploaded-latest.json"
+          aws s3api get-object --bucket "$R2_BUCKET" --key "$MANIFEST_KEY" \
+            --endpoint-url "$R2_ENDPOINT" "$UPLOADED_MANIFEST" >/dev/null
+          cmp -s "$MANIFEST" "$UPLOADED_MANIFEST" || fail "The manifest read back from R2 does not match the file just uploaded."
+          jq -e \
+            --arg channel "$CHANNEL" \
+            --arg version "$VERSION" \
+            --arg key "$KEY" \
+            --arg sha "$EXPECTED_SHA" \
+            --argjson size "$EXPECTED_SIZE" \
+            '.schemaVersion == 1
+              and .channel == $channel
+              and .platforms.windows.version == $version
+              and .platforms.windows.key == $key
+              and .platforms.windows.sha256 == $sha
+              and .platforms.windows.sizeBytes == $size' \
+            "$UPLOADED_MANIFEST" >/dev/null || fail "The uploaded manifest does not describe this release."
+
+          {
+            echo "### Staging Windows release published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION} |"
+            echo "| Asset | ${KEY} |"
+            echo "| Sidecar | ${SIDECAR_KEY} |"
+            echo "| Size | ${EXPECTED_SIZE} bytes |"
+            echo "| SHA-256 | ${EXPECTED_SHA} |"
+            echo "| Manifest | ${MANIFEST_KEY} (written last) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------------------------
+  # Disabled placeholders. They are unreachable on purpose so a future platform cannot publish
+  # half a release by accident. When enabling one:
+  #   1. add a build job and a workflow artifact for its signed/notarized output;
+  #   2. extend publish to verify and upload v2/<platform>/<version>/..., then call
+  #      scripts/make-manifest.mjs with --platform macos|android;
+  #   3. keep the manifest write last.
+  # ---------------------------------------------------------------------------------------------
+  macos:
+    name: macOS (disabled - not implemented)
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Not implemented
+        run: echo "macOS is not part of the v2 release pipeline yet."
+
+  android:
+    name: Android (disabled - not implemented)
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Not implemented
+        run: echo "Android is not part of the v2 release pipeline yet."
