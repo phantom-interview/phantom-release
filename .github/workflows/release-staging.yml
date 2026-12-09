@@ -277,13 +277,14 @@ jobs:
 
             # --- source revision -------------------------------------------------------------
             [ -n "${PRIVATE_TOKEN:-}" ] || fail "PRIVATE_REPO_TOKEN is not configured."
-            REF="${INPUT_SOURCE_REF:-}"
-            if [ -z "$REF" ]; then
-              REF="$(GH_TOKEN="$PRIVATE_TOKEN" gh api "repos/$PRIVATE_REPOSITORY" --jq '.default_branch' 2>/dev/null || true)"
+            REF="$(printf '%s' "${INPUT_SOURCE_REF:-}" | tr -d '[:space:]')"
+            if [ -z "$REF" ] || [ "$REF" = "null" ] || [ "$REF" = "undefined" ]; then
+              REF="$(GH_TOKEN="$PRIVATE_TOKEN" gh api "repos/$PRIVATE_REPOSITORY" --jq '.default_branch' 2>/dev/null | tr -d '[:space:]' || true)"
             fi
             REF="${REF:-$PRIVATE_SOURCE_REF_FALLBACK}"
+            echo "Resolved source ref: '${REF}'"
             if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' <<< "$REF"; then
-              fail "source_ref is not a valid branch, tag, or commit SHA."
+              fail "source_ref is not a valid branch, tag, or commit SHA (got '${REF}')."
             fi
             if grep -q '\.\.' <<< "$REF"; then
               fail "source_ref is not a valid branch, tag, or commit SHA."
