@@ -30,9 +30,9 @@ on:
         required: true
         type: string
       version_code:
-        description: "Positive Android versionCode (must grow across channels)."
+        description: "Positive Android versionCode (must grow for this applicationId)."
         required: true
-        type: number
+        type: string
       source_ref:
         description: "Branch, tag, or commit SHA in phantom-interview/phantom-android."
         required: false
