@@ -1,0 +1,42 @@
+name: Release macOS production (R2)
+
+# Thin wrapper around the reusable macOS release workflow. Every run publishes one immutable R2
+# key set; there is no auto-advance and only clean X.Y.Z versions are accepted.
+#
+# The build is unsigned (ad-hoc only, no Developer ID and no notarization). The R2 upload uses the
+# `production` environment; put required reviewers there to gate a production macOS release. The
+# exact object key is:
+#   v2/macos/<version>/Phantom-macOS-<version>.zip
+# plus a `.sha256` sidecar, and v2/latest.json is written last.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Clean SemVer to publish, for example 1.5.0. Pre-release suffixes are rejected."
+        required: true
+        type: string
+      source_ref:
+        description: "Branch, tag, or commit SHA in phantom-interview/phantom-mac-app."
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+# One production macOS release at a time. Publishing is a read-modify-write of v2/latest.json, and
+# cancelling mid-publish could leave a half-updated channel. Staging uses its own group.
+concurrency:
+  group: release-macos-prod
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Production macOS release
+    uses: ./.github/workflows/_release-macos.yml
+    with:
+      channel: prod
+      version: ${{ inputs.version }}
+      source_ref: ${{ inputs.source_ref }}
+    secrets: inherit

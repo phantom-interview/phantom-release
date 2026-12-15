@@ -1,0 +1,584 @@
+name: Release macOS (reusable)
+
+# Reusable macOS staging/production release pipeline for the v2 R2 contract.
+#
+# Callers:
+#   release-macos-staging.yml  -> channel=staging, environment staging
+#   release-macos-prod.yml     -> channel=prod,    environment production
+#
+# macOS builds are unsigned. There is no Developer ID certificate and no notarization: the source
+# repository's Scripts/build-app.sh ad-hoc signs the bundle with `codesign --sign -`. Gatekeeper
+# will still warn on first open, so the published zip is a direct/enterprise download, not a
+# double-clickable internet-distributed app.
+#
+# The private macOS source is checked out read-only, built on a macOS runner, and handed to the
+# Linux publish job as a workflow artifact. No GitHub Release is created: R2 + v2/latest.json are
+# the runtime contract.
+#
+# Only one environment is involved: `staging` / `production` hold the R2 credentials and, for prod,
+# the approval gate. Callers forward the secrets with `secrets: inherit`; the publish job names its
+# environment so the R2 values come from there rather than the caller's repository scope.
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: "Release channel: staging or prod."
+        required: true
+        type: string
+      version:
+        description: "SemVer to publish. prod requires clean X.Y.Z; staging may use a pre-release."
+        required: true
+        type: string
+      source_ref:
+        description: "Branch, tag, or commit SHA in phantom-interview/phantom-mac-app."
+        required: false
+        type: string
+        default: main
+    secrets:
+      PRIVATE_REPO_TOKEN:
+        description: "Contents: Read token for phantom-interview/phantom-mac-app."
+        required: true
+      # Environment secrets. Callers use `secrets: inherit`; the value is resolved from the
+      # environment named by the publish job below, not from the caller. They are declared so the
+      # reusable interface documents the required names and required: false lets the explicit
+      # checks in the job report a missing value instead of failing before the run starts.
+      R2_ACCOUNT_ID:
+        description: "Cloudflare account id (staging or production)."
+        required: false
+      R2_ACCESS_KEY_ID:
+        description: "R2 access key id (staging or production)."
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        description: "R2 secret access key (staging or production)."
+        required: false
+      R2_BUCKET:
+        description: "R2 bucket name (staging or production)."
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  MACOS_REPOSITORY: phantom-interview/phantom-mac-app
+  CHANNEL: ${{ inputs.channel }}
+  EXPECTED_BUCKET: ${{ inputs.channel == 'prod' && 'phantom-release-prod' || 'phantom-release-staging' }}
+  MANIFEST_KEY: v2/latest.json
+  AWS_DEFAULT_REGION: auto
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_PAGER: ""
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # Build: unsigned app bundle. This job never sees R2 credentials.
+  # ---------------------------------------------------------------------------------------------
+  macos:
+    name: Build unsigned macOS app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Validate the release inputs
+        id: validate
+        env:
+          VERSION: ${{ inputs.version }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          case "${CHANNEL:-}" in
+            staging|prod) ;;
+            *) fail "channel must be staging or prod, got '${CHANNEL:-}'." ;;
+          esac
+
+          # SemVer 2.0.0 without build metadata, matching scripts/make-manifest.mjs. Staging may
+          # carry a pre-release; prod requires clean X.Y.Z.
+          CLEAN_SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          STAGING_SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [ "$CHANNEL" = "prod" ]; then
+            SEMVER_RE="$CLEAN_SEMVER_RE"
+          else
+            SEMVER_RE="$STAGING_SEMVER_RE"
+          fi
+          [[ "${VERSION:-}" =~ $SEMVER_RE ]] || fail "version '${VERSION:-}' is not valid SemVer for the ${CHANNEL} channel."
+
+          REF="$(printf '%s' "${SOURCE_REF:-main}" | tr -d '[:space:]')"
+          [ -n "$REF" ] || REF="main"
+          if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' <<< "$REF"; then
+            fail "source_ref is not a valid branch, tag, or commit SHA (got '${REF}')."
+          fi
+          if grep -q '\.\.' <<< "$REF"; then
+            fail "source_ref is not a valid branch, tag, or commit SHA."
+          fi
+
+          {
+            echo "source_ref=$REF"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated ${CHANNEL} release ${VERSION} from ${MACOS_REPOSITORY}@${REF}."
+
+      - name: Check the source repository token
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "PRIVATE_REPO_TOKEN is not configured; it must be able to read ${MACOS_REPOSITORY}." >&2
+            exit 1
+          fi
+
+      - name: Check out the private macOS source (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MACOS_REPOSITORY }}
+          ref: ${{ steps.validate.outputs.source_ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: phantom-macos
+          persist-credentials: false
+
+      - name: Select the standard Xcode toolchain
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode.app ]; then
+            sudo xcode-select -s /Applications/Xcode.app
+          else
+            # Hosted images whose default is already an Xcode app use that selection.
+            echo "Using the runner's default developer directory: $(xcode-select -p)"
+          fi
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+
+      - name: Build the unsigned macOS app
+        id: build
+        working-directory: phantom-macos
+        env:
+          PHANTOM_PRODUCT_VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          LOG="$RUNNER_TEMP/macos-build.log"
+          if ./Scripts/build-app.sh >"$LOG" 2>&1; then
+            echo "build_script=Scripts/build-app.sh" >> "$GITHUB_OUTPUT"
+            echo "Scripts/build-app.sh produced dist/Phantom.app."
+            exit 0
+          fi
+
+          # The Xcode runner may not carry the Command Line Tools SDKs (15.4/26.5/26) that the
+          # source repository's script pins for SwiftUI macro compatibility. Report only a fixed
+          # category: the source is private, so the build log must not be printed.
+          REASON="unrecognised build-script failure"
+          if grep -qiE 'no pinned SDK|SDKs/MacOSX' "$LOG"; then
+            REASON="the pinned Command Line Tools SDK is absent on this Xcode runner"
+          elif grep -qiE 'macro|plugin|SwiftUI' "$LOG"; then
+            REASON="the selected SDK does not provide the SwiftUI macro plugin"
+          fi
+          echo "Scripts/build-app.sh failed (${REASON}); falling back to swift build and manual app assembly."
+
+          # Fallback only when the script did not produce a usable app. The result must match the
+          # bundle layout and ad-hoc signing that Scripts/build-app.sh would have produced.
+          unset SDKROOT || true
+          swift build -c release --disable-sandbox --product Phantom >"$LOG" 2>&1 \
+            || fail "swift build failed after Scripts/build-app.sh failed (${REASON})."
+          BIN_DIR="$(swift build -c release --disable-sandbox --show-bin-path)"
+          [ -x "$BIN_DIR/Phantom" ] || fail "swift build produced no Phantom executable."
+
+          APP="$PWD/dist/Phantom.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "$BIN_DIR/Phantom" "$APP/Contents/MacOS/Phantom"
+          cp Packaging/Info.plist "$APP/Contents/Info.plist"
+
+          # CFBundleVersion must be one to three period-separated integers; the channel suffix
+          # stays in the human-readable short version only.
+          NUMERIC_VERSION="${PHANTOM_PRODUCT_VERSION%%-*}"
+          NUMERIC_VERSION="${NUMERIC_VERSION%%+*}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PHANTOM_PRODUCT_VERSION" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NUMERIC_VERSION" "$APP/Contents/Info.plist"
+          if [ -f phantom.hosted.json ]; then
+            cp phantom.hosted.json "$APP/Contents/Resources/phantom.hosted.json"
+          fi
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --sign - --options runtime \
+            --entitlements Packaging/Phantom.entitlements "$APP"
+
+          {
+            echo "build_script=fallback"
+            echo "fallback_reason=$REASON"
+          } >> "$GITHUB_OUTPUT"
+          echo "Fallback build produced dist/Phantom.app."
+
+      - name: Verify the bundle and run the self-check
+        working-directory: phantom-macos
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          APP="$PWD/dist/Phantom.app"
+          [ -d "$APP" ] || fail "dist/Phantom.app was not produced."
+          [ -x "$APP/Contents/MacOS/Phantom" ] || fail "dist/Phantom.app has no executable Contents/MacOS/Phantom."
+          [ -f "$APP/Contents/Info.plist" ] || fail "dist/Phantom.app has no Contents/Info.plist."
+          plutil -lint "$APP/Contents/Info.plist"
+
+          SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          [ "$SHORT_VERSION" = "$VERSION" ] || fail "The bundle version is '${SHORT_VERSION}', not '${VERSION}'."
+
+          # Unsigned release: the only signature is the ad-hoc one applied by the build, and it
+          # must at least be internally valid. No certificate or notarization is expected.
+          codesign --verify --strict "$APP"
+          file "$APP/Contents/MacOS/Phantom"
+
+          "$APP/Contents/MacOS/Phantom" --self-check | tee "$RUNNER_TEMP/macos-self-check.log"
+          grep -q "self-check passed" "$RUNNER_TEMP/macos-self-check.log" \
+            || fail "Phantom --self-check did not report success."
+
+      - name: Package the app and checksum the archive
+        id: package
+        working-directory: phantom-macos
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          SOURCE_REF: ${{ steps.validate.outputs.source_ref }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          APP="$PWD/dist/Phantom.app"
+          ASSET_NAME="Phantom-macOS-${VERSION}.zip"
+          ZIP="$RUNNER_TEMP/$ASSET_NAME"
+          CHECK_DIR="$RUNNER_TEMP/macos-zip-check"
+
+          # ditto preserves the bundle directory, executable bit, and resource forks, so the
+          # archive extracts as `Phantom.app` at its root.
+          rm -rf "$CHECK_DIR"
+          ( cd dist && ditto -c -k --sequesterRsrc --keepParent Phantom.app "$ZIP" )
+          [ -f "$ZIP" ] || fail "ditto did not create ${ASSET_NAME}."
+          mkdir -p "$CHECK_DIR"
+          ditto -x -k "$ZIP" "$CHECK_DIR"
+          [ -x "$CHECK_DIR/Phantom.app/Contents/MacOS/Phantom" ] \
+            || fail "The zip does not preserve Phantom.app/Contents/MacOS/Phantom."
+          [ -f "$CHECK_DIR/Phantom.app/Contents/Info.plist" ] \
+            || fail "The zip does not preserve Phantom.app/Contents/Info.plist."
+
+          SHA256="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+          SIZE="$(wc -c < "$ZIP" | tr -d '[:space:]')"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA" \
+            || fail "Could not resolve the checked-out macOS commit SHA."
+
+          KEY="v2/macos/${VERSION}/${ASSET_NAME}"
+          SIDECAR_KEY="${KEY}.sha256"
+
+          jq -n \
+            --arg channel "$CHANNEL" \
+            --arg version "$VERSION" \
+            --arg assetName "$ASSET_NAME" \
+            --arg key "$KEY" \
+            --arg sidecarKey "$SIDECAR_KEY" \
+            --arg sha256 "$SHA256" \
+            --argjson sizeBytes "$SIZE" \
+            --arg sourceRef "$SOURCE_REF" \
+            --arg sourceSha "$SOURCE_SHA" \
+            '{
+              channel: $channel,
+              version: $version,
+              platform: "macos",
+              assetName: $assetName,
+              key: $key,
+              sidecarKey: $sidecarKey,
+              sha256: $sha256,
+              sizeBytes: $sizeBytes,
+              sourceRef: $sourceRef,
+              sourceSha: $sourceSha,
+              releaseTag: ""
+            }' > "$RUNNER_TEMP/macos-release-metadata.json"
+
+          {
+            echo "sha256=$SHA256"
+            echo "size=$SIZE"
+            echo "source_sha=$SOURCE_SHA"
+            echo "asset_name=$ASSET_NAME"
+            echo "key=$KEY"
+            echo "sidecar_key=$SIDECAR_KEY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Summarize the macOS build
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          ASSET_NAME: ${{ steps.package.outputs.asset_name }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          SIZE: ${{ steps.package.outputs.size }}
+          BUILD_SCRIPT: ${{ steps.build.outputs.build_script }}
+          FALLBACK_REASON: ${{ steps.build.outputs.fallback_reason }}
+        run: |
+          {
+            echo "### macOS ${CHANNEL} build"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION} |"
+            echo "| Asset | ${ASSET_NAME} |"
+            echo "| Size | ${SIZE} bytes |"
+            echo "| SHA-256 | ${SHA256} |"
+            echo "| Signing | unsigned / ad-hoc only |"
+            echo "| Build path | ${BUILD_SCRIPT} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${BUILD_SCRIPT}" = "fallback" ]; then
+            {
+              echo "| Fallback | Scripts/build-app.sh failed: ${FALLBACK_REASON}; rebuilt with swift build. |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the app archive for the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            ${{ runner.temp }}/${{ steps.package.outputs.asset_name }}
+            ${{ runner.temp }}/macos-release-metadata.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # ---------------------------------------------------------------------------------------------
+  # Publish: the only job with R2 credentials. The asset and sidecar are immutable; the manifest
+  # is mutable and is written last.
+  # ---------------------------------------------------------------------------------------------
+  publish:
+    name: Upload assets and publish manifest
+    needs: [macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.channel == 'prod' && 'production' || 'staging' }}
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Check out the release repo for the manifest tool
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the app archive and build metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: ${{ runner.temp }}/release
+
+      - name: Upload the immutable assets, verify them, then publish the manifest
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          META_DIR="$RUNNER_TEMP/release"
+          META="$META_DIR/macos-release-metadata.json"
+          [ -f "$META" ] || fail "The macOS build metadata artifact is missing."
+
+          VERSION="$(jq -r '.version // empty' "$META")"
+          ASSET_NAME="$(jq -r '.assetName // empty' "$META")"
+          KEY="$(jq -r '.key // empty' "$META")"
+          SIDECAR_KEY="$(jq -r '.sidecarKey // empty' "$META")"
+          SOURCE_REF="$(jq -r '.sourceRef // empty' "$META")"
+          SOURCE_SHA="$(jq -r '.sourceSha // empty' "$META")"
+          EXPECTED_SHA="$(jq -r '.sha256 // empty' "$META")"
+          EXPECTED_SIZE="$(jq -r '.sizeBytes // empty' "$META")"
+
+          [ "$(jq -r '.channel // empty' "$META")" = "$CHANNEL" ] || fail "The build metadata is for the wrong channel."
+          [ "$VERSION" = "$INPUT_VERSION" ] || fail "The build metadata is for version '${VERSION}', not '${INPUT_VERSION}'."
+          [ "$(jq -r '.platform // empty' "$META")" = "macos" ] || fail "The build metadata is for the wrong platform."
+          [ "$ASSET_NAME" = "Phantom-macOS-${VERSION}.zip" ] || fail "The build metadata contains an unexpected asset name."
+          [ "$KEY" = "v2/macos/${VERSION}/${ASSET_NAME}" ] || fail "The build metadata contains an unexpected asset key."
+          [ "$SIDECAR_KEY" = "${KEY}.sha256" ] || fail "The build metadata contains an unexpected sidecar key."
+          [ -n "$SOURCE_REF" ] || fail "The build metadata is missing the source ref."
+          grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA" || fail "The build metadata contains an invalid source SHA."
+          grep -Eq '^[0-9a-f]{64}$' <<< "$EXPECTED_SHA" || fail "The build metadata has an invalid SHA-256."
+          grep -Eq '^[1-9][0-9]*$' <<< "$EXPECTED_SIZE" || fail "The build metadata has an invalid size."
+
+          [ -n "${R2_ACCOUNT_ID:-}" ] || fail "R2_ACCOUNT_ID is not configured in the ${CHANNEL} environment."
+          [ -n "${R2_BUCKET:-}" ] || fail "R2_BUCKET is not configured in the ${CHANNEL} environment."
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || fail "R2_ACCESS_KEY_ID is not configured in the ${CHANNEL} environment."
+          [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || fail "R2_SECRET_ACCESS_KEY is not configured in the ${CHANNEL} environment."
+          [ "$R2_BUCKET" = "$EXPECTED_BUCKET" ] || fail "R2_BUCKET is not the ${CHANNEL} bucket. Check the ${CHANNEL} environment secrets."
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          if ! grep -q -- '--if-none-match' <<< "$(aws s3api put-object help 2>&1 || true)"; then
+            fail "The AWS CLI on this runner does not support --if-none-match; update the AWS CLI v2 installation."
+          fi
+
+          r2_state() {
+            local key="$1" err="$WORK/r2-head.err"
+            if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>"$err"; then
+              printf 'present'
+              return 0
+            fi
+            if grep -qiE '(404|not found|nosuchkey|does not exist)' "$err"; then
+              printf 'missing'
+              return 0
+            fi
+            echo "R2 HEAD failed for ${key}:" >&2
+            cat "$err" >&2
+            return 1
+          }
+
+          # Immutable keys: never overwrite, even with identical bytes. A failed run that already
+          # uploaded one of these objects consumes the version; publish a new version instead.
+          STATE="$(r2_state "$KEY")" || fail "Could not check whether the asset already exists in R2."
+          [ "$STATE" = "missing" ] || fail "Immutable object already exists: ${KEY}. Refusing to overwrite it; publish a new version."
+          STATE="$(r2_state "$SIDECAR_KEY")" || fail "Could not check whether the sidecar already exists in R2."
+          [ "$STATE" = "missing" ] || fail "Immutable object already exists: ${SIDECAR_KEY}. Refusing to overwrite it; publish a new version."
+
+          ZIP="$META_DIR/$ASSET_NAME"
+          [ -f "$ZIP" ] || fail "The macOS app archive artifact is missing."
+
+          ACTUAL_SHA="$(sha256sum "$ZIP" | awk '{print $1}')"
+          ACTUAL_SIZE="$(stat -c '%s' "$ZIP")"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || fail "The downloaded zip SHA-256 does not match the build metadata."
+          [ "$ACTUAL_SIZE" = "$EXPECTED_SIZE" ] || fail "The downloaded zip size does not match the build metadata."
+          unzip -t "$ZIP" >/dev/null || fail "The macOS app archive is not a valid zip."
+          unzip -Z1 "$ZIP" | grep -qx 'Phantom.app/Contents/MacOS/Phantom' \
+            || fail "The macOS app archive does not contain Phantom.app/Contents/MacOS/Phantom."
+
+          # Generate the manifest before uploading immutable objects: this is where the current
+          # R2 manifest is read, other platforms are preserved, and a channel mismatch or a
+          # downgrade is rejected. The file itself is uploaded only after both objects verify.
+          MANIFEST="$WORK/latest.json"
+          NOTES="macOS app bundle (unsigned, ad-hoc signed) from ${SOURCE_REF} (${SOURCE_SHA:0:12}) for the ${CHANNEL} channel."
+          node scripts/make-manifest.mjs \
+            --channel "$CHANNEL" \
+            --version "$VERSION" \
+            --platform macos \
+            --key "$KEY" \
+            --sha256 "$EXPECTED_SHA" \
+            --size "$EXPECTED_SIZE" \
+            --repo "$MACOS_REPOSITORY" \
+            --git-sha "$SOURCE_SHA" \
+            --notes "$NOTES" \
+            --bucket "$R2_BUCKET" \
+            --endpoint "$R2_ENDPOINT" \
+            --manifest-key "$MANIFEST_KEY" \
+            --out "$MANIFEST"
+
+          echo "Uploading ${ASSET_NAME} (${ACTUAL_SIZE} bytes, sha256 ${ACTUAL_SHA})."
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$KEY" \
+            --body "$ZIP" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/zip \
+            --metadata "sha256=${EXPECTED_SHA}" \
+            --if-none-match "*" \
+            >/dev/null; then
+            fail "R2 rejected the conditional asset upload. The object may already exist; immutable keys are never overwritten."
+          fi
+
+          ASSET_HEAD="$(aws s3api head-object --bucket "$R2_BUCKET" --key "$KEY" \
+            --endpoint-url "$R2_ENDPOINT" --output json)"
+          HEAD_SIZE="$(jq -r '.ContentLength // empty' <<<"$ASSET_HEAD")"
+          HEAD_SHA="$(jq -r '.Metadata.sha256 // empty' <<<"$ASSET_HEAD")"
+          [ "$HEAD_SIZE" = "$EXPECTED_SIZE" ] || fail "R2 reports size ${HEAD_SIZE} for the asset; expected ${EXPECTED_SIZE}."
+          [ "$HEAD_SHA" = "$EXPECTED_SHA" ] || fail "R2 reports a different sha256 metadata value for the asset."
+          echo "Verified asset HEAD: size=${HEAD_SIZE} sha256=${HEAD_SHA}"
+
+          SIDECAR_FILE="$WORK/${ASSET_NAME}.sha256"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$ASSET_NAME" > "$SIDECAR_FILE"
+          SIDECAR_SHA="$(sha256sum "$SIDECAR_FILE" | awk '{print $1}')"
+          SIDECAR_SIZE="$(stat -c '%s' "$SIDECAR_FILE")"
+
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$SIDECAR_KEY" \
+            --body "$SIDECAR_FILE" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type text/plain \
+            --metadata "sha256=${SIDECAR_SHA}" \
+            --if-none-match "*" \
+            >/dev/null; then
+            fail "R2 rejected the conditional sidecar upload. The object may already exist; immutable keys are never overwritten."
+          fi
+
+          SIDE_HEAD="$(aws s3api head-object --bucket "$R2_BUCKET" --key "$SIDECAR_KEY" \
+            --endpoint-url "$R2_ENDPOINT" --output json)"
+          SIDE_HEAD_SIZE="$(jq -r '.ContentLength // empty' <<<"$SIDE_HEAD")"
+          SIDE_HEAD_SHA="$(jq -r '.Metadata.sha256 // empty' <<<"$SIDE_HEAD")"
+          [ "$SIDE_HEAD_SIZE" = "$SIDECAR_SIZE" ] || fail "R2 reports the wrong size for the sidecar."
+          [ "$SIDE_HEAD_SHA" = "$SIDECAR_SHA" ] || fail "R2 reports a different sha256 metadata value for the sidecar."
+
+          DOWNLOADED_SIDECAR="$WORK/downloaded.sha256"
+          aws s3api get-object --bucket "$R2_BUCKET" --key "$SIDECAR_KEY" \
+            --endpoint-url "$R2_ENDPOINT" "$DOWNLOADED_SIDECAR" >/dev/null
+          cmp -s "$SIDECAR_FILE" "$DOWNLOADED_SIDECAR" || fail "The uploaded sidecar does not match the expected checksum file."
+          echo "Verified sidecar HEAD and contents."
+
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$MANIFEST_KEY" \
+            --body "$MANIFEST" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/json \
+            --cache-control "no-store" \
+            >/dev/null; then
+            fail "Could not upload ${MANIFEST_KEY}."
+          fi
+
+          UPLOADED_MANIFEST="$WORK/uploaded-latest.json"
+          aws s3api get-object --bucket "$R2_BUCKET" --key "$MANIFEST_KEY" \
+            --endpoint-url "$R2_ENDPOINT" "$UPLOADED_MANIFEST" >/dev/null
+          cmp -s "$MANIFEST" "$UPLOADED_MANIFEST" || fail "The manifest read back from R2 does not match the file just uploaded."
+          jq -e \
+            --arg channel "$CHANNEL" \
+            --arg version "$VERSION" \
+            --arg key "$KEY" \
+            --arg sha "$EXPECTED_SHA" \
+            --argjson size "$EXPECTED_SIZE" \
+            '.schemaVersion == 1
+              and .channel == $channel
+              and .platforms.macos.version == $version
+              and .platforms.macos.key == $key
+              and .platforms.macos.sha256 == $sha
+              and .platforms.macos.sizeBytes == $size' \
+            "$UPLOADED_MANIFEST" >/dev/null || fail "The uploaded manifest does not describe this release."
+
+          {
+            echo "### ${CHANNEL} macOS release published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION} |"
+            echo "| Asset | ${KEY} |"
+            echo "| Sidecar | ${SIDECAR_KEY} |"
+            echo "| Size | ${EXPECTED_SIZE} bytes |"
+            echo "| SHA-256 | ${EXPECTED_SHA} |"
+            echo "| Signing | unsigned / ad-hoc only |"
+            echo "| Manifest | ${MANIFEST_KEY} (written last) |"
+          } >> "$GITHUB_STEP_SUMMARY"

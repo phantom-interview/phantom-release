@@ -8,7 +8,8 @@ name: Release Windows production (v2)
 #   tag v2-prod-X.Y.Z   takes the version from the tag (clean SemVer only)
 #   workflow_dispatch   takes the required `version` input
 #
-# macOS and Android are deliberately disabled placeholders at the bottom of this file.
+# This file publishes Windows only. Android and macOS have their own reusable workflows
+# (_release-android.yml / _release-macos.yml) and staging/production wrappers.
 
 on:
   push:
@@ -653,24 +654,3 @@ jobs:
             echo "| SHA-256 | ${EXPECTED_SHA} |"
             echo "| Manifest | ${MANIFEST_KEY} (written last) |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-  # ---------------------------------------------------------------------------------------------
-  # Disabled placeholders. Enabling macOS/Android requires a build artifact, a signed output, the
-  # matching v2/<platform>/<version>/ keys, a make-manifest call with --platform, and the manifest
-  # write last. They are unreachable until then.
-  # ---------------------------------------------------------------------------------------------
-  macos:
-    name: macOS (disabled - not implemented)
-    if: ${{ false }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Not implemented
-        run: echo "macOS is not part of the v2 release pipeline yet."
-
-  android:
-    name: Android (disabled - not implemented)
-    if: ${{ false }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Not implemented
-        run: echo "Android is not part of the v2 release pipeline yet."

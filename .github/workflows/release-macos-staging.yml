@@ -1,0 +1,41 @@
+name: Release macOS staging (R2)
+
+# Thin wrapper around the reusable macOS release workflow. The version is explicit because every
+# run publishes one immutable R2 key set; there is no auto-advance.
+#
+# The build is unsigned (ad-hoc only, no Developer ID and no notarization). The R2 upload uses the
+# `staging` environment and requires no reviewers. The exact object key is:
+#   v2/macos/<version>/Phantom-macOS-<version>.zip
+# plus a `.sha256` sidecar, and v2/latest.json is written last.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer to publish, for example 1.5.0-rc.1."
+        required: true
+        type: string
+      source_ref:
+        description: "Branch, tag, or commit SHA in phantom-interview/phantom-mac-app."
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+# One staging macOS release at a time. Publishing is a read-modify-write of v2/latest.json, and
+# cancelling mid-publish could leave a half-updated channel. Prod uses its own group.
+concurrency:
+  group: release-macos-staging
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Staging macOS release
+    uses: ./.github/workflows/_release-macos.yml
+    with:
+      channel: staging
+      version: ${{ inputs.version }}
+      source_ref: ${{ inputs.source_ref }}
+    secrets: inherit
