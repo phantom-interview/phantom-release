@@ -1,4 +1,4 @@
-name: Release production (v2)
+name: Release Windows production (v2)
 
 # Publishes an immutable, clean-SemVer Windows x64 build to the private Cloudflare R2 production
 # bucket and moves v2/latest.json last. The upload job runs in the GitHub Environment

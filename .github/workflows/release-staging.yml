@@ -1,4 +1,4 @@
-name: Release staging (v2)
+name: Release Windows staging (v2)
 
 # Publishes an immutable Windows x64 build to the private Cloudflare R2 staging bucket and moves
 # v2/latest.json last. There is no GitHub Release in this path: R2 + the manifest are the runtime
