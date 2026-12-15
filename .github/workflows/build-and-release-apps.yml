@@ -1,0 +1,144 @@
+name: Build and Release apps
+
+# Unified entry point. It dispatches the per-platform R2 release workflows so each platform keeps
+# its own build, signing environment, immutable key and manifest pointer. Disabled platforms are
+# not dispatched. Each child workflow owns its own concurrency and writes v2/latest.json last.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "staging or prod"
+        required: true
+        type: choice
+        options: [staging, prod]
+        default: staging
+      version:
+        description: "SemVer for the run (prod: clean X.Y.Z; staging: pre-release allowed)."
+        required: true
+        type: string
+      version_code:
+        description: "Android versionCode (monotonic integer; required when Android is selected)."
+        required: false
+        type: string
+        default: ""
+      windows_source_ref:
+        description: "Windows source ref (empty = workflow default)."
+        required: false
+        type: string
+        default: ""
+      android_source_ref:
+        description: "Android source ref (empty = main)."
+        required: false
+        type: string
+        default: ""
+      build_windows:
+        description: "Dispatch the Windows R2 release."
+        required: false
+        type: boolean
+        default: true
+      build_macos:
+        description: "Dispatch the macOS R2 release (workflow lands with the macOS import)."
+        required: false
+        type: boolean
+        default: false
+      build_android:
+        description: "Dispatch the Android R2 release."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  dispatch:
+    name: Dispatch selected releases
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+          BUILD_MACOS: ${{ inputs.build_macos }}
+          BUILD_ANDROID: ${{ inputs.build_android }}
+        run: |
+          set -euo pipefail
+          CASE_SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          CLEAN_SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ! [[ "$VERSION" =~ $CASE_SEMVER ]]; then
+            echo "version must be SemVer without build metadata." >&2
+            exit 1
+          fi
+          if [ "$CHANNEL" = "prod" ] && ! [[ "$VERSION" =~ $CLEAN_SEMVER ]]; then
+            echo "prod requires a clean X.Y.Z version." >&2
+            exit 1
+          fi
+          if [ "$BUILD_ANDROID" = "true" ]; then
+            if ! [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+              echo "version_code is required when Android is selected." >&2
+              exit 1
+            fi
+          fi
+          if [ "$BUILD_WINDOWS" != "true" ] && [ "$BUILD_MACOS" != "true" ] && [ "$BUILD_ANDROID" != "true" ]; then
+            echo "Select at least one platform." >&2
+            exit 1
+          fi
+          if [ "$BUILD_MACOS" = "true" ]; then
+            echo "macOS release workflow is not available yet; disable build_macos." >&2
+            exit 1
+          fi
+
+      - name: Dispatch Windows
+        if: ${{ inputs.build_windows }}
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          SOURCE_REF: ${{ inputs.windows_source_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" = "prod" ]; then
+            WF="Release Windows production (v2)"
+          else
+            WF="Release Windows staging (v2)"
+          fi
+          ARGS=(--repo "$GITHUB_REPOSITORY" --ref main "$WF" -f "version=$VERSION")
+          if [ -n "$SOURCE_REF" ]; then ARGS+=(-f "source_ref=$SOURCE_REF"); fi
+          gh workflow run "${ARGS[@]}"
+          echo "Dispatched: $WF $VERSION"
+
+      - name: Dispatch Android
+        if: ${{ inputs.build_android }}
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          SOURCE_REF: ${{ inputs.android_source_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" = "prod" ]; then
+            WF="Release Android production (R2)"
+          else
+            WF="Release Android staging (R2)"
+          fi
+          ARGS=(--repo "$GITHUB_REPOSITORY" --ref main "$WF" -f "version=$VERSION" -f "version_code=$VERSION_CODE")
+          if [ -n "$SOURCE_REF" ]; then ARGS+=(-f "source_ref=$SOURCE_REF"); fi
+          gh workflow run "${ARGS[@]}"
+          echo "Dispatched: $WF $VERSION (code $VERSION_CODE)"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Build and Release apps"
+            echo ""
+            echo "Child workflows were dispatched for channel \`${{ inputs.channel }}\`, version \`${{ inputs.version }}\`."
+            echo ""
+            echo "Each child workflow runs independently and updates its own \`v2/latest.json\` platform pointer."
+            echo "Open the Actions tab to follow the child runs."
+          } >> "$GITHUB_STEP_SUMMARY"
