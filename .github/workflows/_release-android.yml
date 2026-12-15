@@ -34,13 +34,13 @@ on:
         required: true
         type: number
       source_ref:
-        description: "Branch, tag, or commit SHA in tapas-patra/phantom-android."
+        description: "Branch, tag, or commit SHA in phantom-interview/phantom-android."
         required: false
         type: string
         default: main
     secrets:
       PRIVATE_REPO_TOKEN:
-        description: "Contents: Read token for tapas-patra/phantom-android."
+        description: "Contents: Read token for phantom-interview/phantom-android."
         required: true
       # Environment secrets. Callers use `secrets: inherit`; the value is resolved from the
       # environment named by each job below, not from the caller. They are declared so the
@@ -75,7 +75,7 @@ permissions:
   contents: read
 
 env:
-  ANDROID_REPOSITORY: tapas-patra/phantom-android
+  ANDROID_REPOSITORY: phantom-interview/phantom-android
   CHANNEL: ${{ inputs.channel }}
   EXPECTED_BUCKET: ${{ inputs.channel == 'prod' && 'phantom-release-prod' || 'phantom-release-staging' }}
   MANIFEST_KEY: v2/latest.json

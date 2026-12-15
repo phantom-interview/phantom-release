@@ -21,7 +21,7 @@ on:
         required: true
         type: number
       source_ref:
-        description: "Branch, tag, or commit SHA in tapas-patra/phantom-android."
+        description: "Branch, tag, or commit SHA in phantom-interview/phantom-android."
         required: false
         type: string
         default: main

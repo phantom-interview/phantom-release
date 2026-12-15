@@ -30,14 +30,14 @@ signing, and publish logic lives in the reusable file, so the two channels canno
 | --- | --- | --- | --- |
 | `version` | yes | — | SemVer. prod requires clean `X.Y.Z`; staging may use a pre-release such as `1.5.0-rc.1`. |
 | `version_code` | yes | — | Positive Android `versionCode` (max `2100000000`). It must grow across staging and prod. |
-| `source_ref` | no | `main` | Branch, tag, or commit SHA in `tapas-patra/phantom-android`. |
+| `source_ref` | no | `main` | Branch, tag, or commit SHA in `phantom-interview/phantom-android`. |
 
 `version` and `version_code` are explicit: each run publishes exactly one immutable R2 key set, and
 there is no auto-advance. Every Android manifest entry stores `versionCode` alongside `version`.
 
 ### Build and sign
 
-The build/sign job checks out `tapas-patra/phantom-android` at `source_ref` into `phantom-android`,
+The build/sign job checks out `phantom-interview/phantom-android` at `source_ref` into `phantom-android`,
 then:
 
 - sets up JDK 21, Gradle (wrapper), and Android SDK platform `platforms;android-36.1`;
@@ -94,7 +94,7 @@ R2_SECRET_ACCESS_KEY
 R2_BUCKET                # phantom-release-staging or phantom-release-prod
 ```
 
-Repository secret `PRIVATE_REPO_TOKEN` must be able to read `tapas-patra/phantom-android`. The
+Repository secret `PRIVATE_REPO_TOKEN` must be able to read `phantom-interview/phantom-android`. The
 wrappers pass secrets with `secrets: inherit`; GitHub resolves the environment secrets from the
 environment named by each job in the reusable workflow. The publish job asserts that `R2_BUCKET`
 matches its channel, so copying staging credentials into production fails before any upload.

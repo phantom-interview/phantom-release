@@ -100,7 +100,7 @@ run, not a runtime download dependency.
 
 ### Android
 
-The Android source is `tapas-patra/phantom-android`, checked out read-only at `source_ref` (default
+The Android source is `phantom-interview/phantom-android`, checked out read-only at `source_ref` (default
 `main`) into `phantom-android`. `_release-android.yml` builds and signs it in one job because both
 steps need the same per-channel environment:
 
@@ -257,7 +257,7 @@ node scripts/make-manifest.mjs \
   --key v2/android/1.5.0-rc.1/Phantom-Android-1.5.0-rc.1.apk \
   --sha256 "$SHA256" \
   --size "$SIZE" \
-  --repo tapas-patra/phantom-android \
+  --repo phantom-interview/phantom-android \
   --git-sha "$SOURCE_SHA" \
   --notes "Android APK" \
   --bucket "$R2_BUCKET" \
@@ -323,7 +323,7 @@ PRIVATE_REPO_TOKEN
 ```
 
 A fine-grained token with **Contents: Read-only** on `phantom-interview/phantom-windows-app` and
-`tapas-patra/phantom-android`, used only by `actions/checkout` and the Windows plan job's `gh api`
+`phantom-interview/phantom-android`, used only by `actions/checkout` and the Windows plan job's `gh api`
 lookup. It is not stored in the environments.
 
 The workflows assert that `R2_BUCKET` is the expected bucket for their channel, so copying the
