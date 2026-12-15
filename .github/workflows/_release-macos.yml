@@ -154,6 +154,24 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Write the channel hosted configuration
+        working-directory: phantom-macos
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" = "prod" ]; then
+            API="https://phantom-api.phantominterview.in"
+            APP="https://app.phantominterview.in"
+            WEB="https://phantominterview.in"
+          else
+            API="https://phantom-api-dev.phantominterview.in"
+            APP="https://app-staging.phantominterview.in"
+            WEB="https://staging.phantominterview.in"
+          fi
+          printf '%s\n' "{\"websiteBaseUrl\":\"$WEB\",\"appBaseUrl\":\"$APP\",\"apiBaseUrl\":\"$API\"}" > phantom.hosted.json
+          cat phantom.hosted.json
+
       - name: Build the unsigned macOS app
         id: build
         working-directory: phantom-macos
