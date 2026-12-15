@@ -154,29 +154,12 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Write the channel hosted configuration
-        working-directory: phantom-macos
-        env:
-          CHANNEL: ${{ inputs.channel }}
-        run: |
-          set -euo pipefail
-          if [ "$CHANNEL" = "prod" ]; then
-            API="https://phantom-api.phantominterview.in"
-            APP="https://app.phantominterview.in"
-            WEB="https://phantominterview.in"
-          else
-            API="https://phantom-api-dev.phantominterview.in"
-            APP="https://app-staging.phantominterview.in"
-            WEB="https://staging.phantominterview.in"
-          fi
-          printf '%s\n' "{\"websiteBaseUrl\":\"$WEB\",\"appBaseUrl\":\"$APP\",\"apiBaseUrl\":\"$API\"}" > phantom.hosted.json
-          cat phantom.hosted.json
-
       - name: Build the unsigned macOS app
         id: build
         working-directory: phantom-macos
         env:
           PHANTOM_PRODUCT_VERSION: ${{ steps.validate.outputs.version }}
+          PHANTOM_ENVIRONMENT: ${{ inputs.channel == 'prod' && 'Production' || 'Staging' }}
         run: |
           set -euo pipefail
 
@@ -223,9 +206,6 @@ jobs:
           NUMERIC_VERSION="${NUMERIC_VERSION%%+*}"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PHANTOM_PRODUCT_VERSION" "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NUMERIC_VERSION" "$APP/Contents/Info.plist"
-          if [ -f phantom.hosted.json ]; then
-            cp phantom.hosted.json "$APP/Contents/Resources/phantom.hosted.json"
-          fi
           plutil -lint "$APP/Contents/Info.plist"
           codesign --force --sign - --options runtime \
             --entitlements Packaging/Phantom.entitlements "$APP"
