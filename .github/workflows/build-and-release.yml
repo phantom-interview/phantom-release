@@ -74,6 +74,8 @@ concurrency:
 
 env:
   PRIVATE_REPOSITORY: tapas-patra/Phantom
+  # Separate v2 Android repo. Override here if the owner/name differs.
+  ANDROID_REPOSITORY: tapas-patra/phantom-android
   # Used only when the private repo's default branch cannot be read from the API. The real
   # default branch is resolved at run time, so a rename upstream needs no edit here.
   PRIVATE_SOURCE_REF_FALLBACK: master
@@ -580,6 +582,16 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
 
+      - name: Check out the v2 Android source
+        if: steps.plan.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ANDROID_REPOSITORY }}
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: phantom-android
+          persist-credentials: false
+
       - name: Refuse to build if local env files were committed
         if: steps.plan.outputs.enabled == 'true'
         run: |
@@ -642,7 +654,7 @@ jobs:
         run: |
           set -euo pipefail
           LOG="$RUNNER_TEMP/android-build.log"
-          if ! ./phantom-companion-android/gradlew --no-daemon -p phantom-companion-android :app:assembleRelease \
+          if ! ./phantom-android/gradlew --no-daemon -p phantom-android :app:assembleRelease \
               "-PphantomVersionName=$PHANTOM_VERSION_NAME" \
               "-PphantomVersionCode=$PHANTOM_VERSION_CODE" \
               -PphantomSkipSigning=true > "$LOG" 2>&1; then
@@ -665,7 +677,7 @@ jobs:
             exit 1
           fi
           rm -f "$LOG"
-          APK="$(find phantom-companion-android/app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -1 || true)"
+          APK="$(find phantom-android/app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -1 || true)"
           if [ -z "$APK" ]; then
             echo "Android build produced no APK." >&2
             exit 1
