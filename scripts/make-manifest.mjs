@@ -46,6 +46,7 @@ const KNOWN_OPTIONS = new Set([
   "channel",
   "version",
   "platform",
+  "version-code",
   "key",
   "sha256",
   "size",
@@ -77,6 +78,8 @@ Release metadata:
   --repo <owner/name>        Source repository. Default: phantom-interview/phantom-windows-app.
   --git-sha <sha>            Commit that was built.
   --git-tag <tag>            Release tag, when the run came from a tag.
+  --version-code <int>       Android versionCode. Required for --platform android; rejected for
+                             other platforms.
   --minimum-version <semver> Minimum supported version. Default: previous entry or 0.0.0.
   --mandatory <true|false>   Force this update. Default: false.
   --notes <text>             Human-readable release note.
@@ -425,6 +428,25 @@ function main() {
     throw new UsageError("--size is too large to represent safely.");
   }
 
+  // Android clients compare versionCode, not just the SemVer string, so the manifest entry has to
+  // carry it. Requiring it for android keeps every Android pointer upgrade-comparable.
+  const rawVersionCode = optional(values, "version-code");
+  let versionCode;
+  if (rawVersionCode !== "") {
+    if (platform !== "android") {
+      throw new UsageError("--version-code is only valid with --platform android.");
+    }
+    if (!/^[1-9]\d*$/.test(rawVersionCode)) {
+      throw new UsageError("--version-code must be a positive integer.");
+    }
+    versionCode = Number(rawVersionCode);
+    if (!Number.isSafeInteger(versionCode)) {
+      throw new UsageError("--version-code is too large to represent safely.");
+    }
+  } else if (platform === "android") {
+    throw new UsageError("--version-code is required for --platform android.");
+  }
+
   const repo = optional(values, "repo") || "phantom-interview/phantom-windows-app";
   validateRepo(repo);
 
@@ -486,6 +508,9 @@ function main() {
     const platforms = { ...previousPlatforms };
     platforms[platform] = {
       version,
+      // Only Android entries carry versionCode; other platforms stay byte-for-byte compatible
+      // with the existing manifest shape.
+      ...(versionCode === undefined ? {} : { versionCode }),
       key,
       sha256,
       sizeBytes,
@@ -512,7 +537,8 @@ function main() {
 
     process.stdout.write(
       `wrote ${outputPath}: schemaVersion=1 channel=${channel} platform=${platform} ` +
-        `version=${version} sizeBytes=${sizeBytes} sha256=${sha256}\n`,
+        `version=${version}${versionCode === undefined ? "" : ` versionCode=${versionCode}`} ` +
+        `sizeBytes=${sizeBytes} sha256=${sha256}\n`,
     );
     process.stdout.write(`current manifest: ${source}\n`);
     process.stdout.write(`platforms: ${Object.keys(platforms).join(", ")}\n`);

@@ -1,0 +1,636 @@
+name: Release Android (reusable)
+
+# Reusable Android staging/production release pipeline for the v2 R2 contract.
+#
+# Callers:
+#   release-android-staging.yml  -> channel=staging, environment android-staging / staging
+#   release-android-prod.yml     -> channel=prod,    environment android-prod    / production
+#
+# The private Android source is checked out read-only, built unsigned, then signed with the
+# channel's keystore. The signed APK and its metadata are handed to the publish job as a workflow
+# artifact. No GitHub Release is created: R2 + v2/latest.json are the runtime contract.
+#
+# Two separate environments are deliberate:
+#   android-staging/android-prod  hold the signing keystore; one per applicationId.
+#   staging/production            hold the R2 credentials and (for prod) the approval gate.
+#
+# Environment secrets are resolved by the job that names the environment. Callers forward the names
+# with `secrets: inherit`; each job below declares its own `environment:` so the values come from the
+# signing or R2 environment, never from the caller's repository scope.
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: "Release channel: staging or prod."
+        required: true
+        type: string
+      version:
+        description: "SemVer to publish. prod requires clean X.Y.Z; staging may use a pre-release."
+        required: true
+        type: string
+      version_code:
+        description: "Positive Android versionCode (must grow across channels)."
+        required: true
+        type: number
+      source_ref:
+        description: "Branch, tag, or commit SHA in tapas-patra/phantom-android."
+        required: false
+        type: string
+        default: main
+    secrets:
+      PRIVATE_REPO_TOKEN:
+        description: "Contents: Read token for tapas-patra/phantom-android."
+        required: true
+      # Environment secrets. Callers use `secrets: inherit`; the value is resolved from the
+      # environment named by each job below, not from the caller. They are declared so the
+      # reusable interface documents the required names and required: false lets the explicit
+      # checks in the jobs report a missing value instead of failing before the run starts.
+      ANDROID_KEYSTORE_BASE64:
+        description: "Base64 PKCS#12/JKS upload keystore (android-staging or android-prod)."
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        description: "Keystore password (android-staging or android-prod)."
+        required: false
+      ANDROID_KEY_PASSWORD:
+        description: "Key password (android-staging or android-prod)."
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: "Key alias (android-staging or android-prod). Default: upload."
+        required: false
+      R2_ACCOUNT_ID:
+        description: "Cloudflare account id (staging or production)."
+        required: false
+      R2_ACCESS_KEY_ID:
+        description: "R2 access key id (staging or production)."
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        description: "R2 secret access key (staging or production)."
+        required: false
+      R2_BUCKET:
+        description: "R2 bucket name (staging or production)."
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_REPOSITORY: tapas-patra/phantom-android
+  CHANNEL: ${{ inputs.channel }}
+  EXPECTED_BUCKET: ${{ inputs.channel == 'prod' && 'phantom-release-prod' || 'phantom-release-staging' }}
+  MANIFEST_KEY: v2/latest.json
+  AWS_DEFAULT_REGION: auto
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_PAGER: ""
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # Build + sign: the only job with the signing keystore. It never sees R2 credentials.
+  # ---------------------------------------------------------------------------------------------
+  android:
+    name: Build and sign Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.channel == 'prod' && 'android-prod' || 'android-staging' }}
+    steps:
+      - name: Validate the release inputs
+        id: validate
+        env:
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          case "${CHANNEL:-}" in
+            staging|prod) ;;
+            *) fail "channel must be staging or prod, got '${CHANNEL:-}'." ;;
+          esac
+
+          # SemVer 2.0.0 without build metadata, matching scripts/make-manifest.mjs. Staging may
+          # carry a pre-release; prod requires clean X.Y.Z.
+          CLEAN_SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          STAGING_SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [ "$CHANNEL" = "prod" ]; then
+            SEMVER_RE="$CLEAN_SEMVER_RE"
+          else
+            SEMVER_RE="$STAGING_SEMVER_RE"
+          fi
+          [[ "${VERSION:-}" =~ $SEMVER_RE ]] || fail "version '${VERSION:-}' is not valid SemVer for the ${CHANNEL} channel."
+          [[ "${VERSION_CODE:-}" =~ ^[1-9][0-9]*$ ]] || fail "version_code must be a positive integer, got '${VERSION_CODE:-}'."
+          if [ "${#VERSION_CODE}" -gt 10 ] || [ "$VERSION_CODE" -gt 2100000000 ]; then
+            fail "version_code must be at most 2100000000 (the Android maximum)."
+          fi
+
+          REF="$(printf '%s' "${SOURCE_REF:-main}" | tr -d '[:space:]')"
+          [ -n "$REF" ] || REF="main"
+          if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' <<< "$REF"; then
+            fail "source_ref is not a valid branch, tag, or commit SHA (got '${REF}')."
+          fi
+          if grep -q '\.\.' <<< "$REF"; then
+            fail "source_ref is not a valid branch, tag, or commit SHA."
+          fi
+
+          {
+            echo "source_ref=$REF"
+            echo "version=$VERSION"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated ${CHANNEL} release ${VERSION} (versionCode ${VERSION_CODE}) from ${ANDROID_REPOSITORY}@${REF}."
+
+      - name: Check signing secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SIGNING_ENV: ${{ inputs.channel == 'prod' && 'android-prod' || 'android-staging' }}
+        run: |
+          set -euo pipefail
+          # Named explicitly because it is the most likely failure, and this log may be public.
+          if [ -z "${KEYSTORE_B64:-}" ] || [ -z "${STORE_PASSWORD:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "Android signing secrets are not configured: set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_PASSWORD on the ${SIGNING_ENV} environment." >&2
+            exit 1
+          fi
+
+      - name: Check out the private Android source (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ANDROID_REPOSITORY }}
+          ref: ${{ steps.validate.outputs.source_ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: phantom-android
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: wrapper
+
+      - name: Ensure the required Android SDK platform
+        env:
+          REQUIRED_PLATFORM: platforms;android-36.1
+        run: |
+          set -euo pipefail
+          PLATFORM="${REQUIRED_PLATFORM:-platforms;android-36.1}"
+          PLATFORM_DIR="${PLATFORM#platforms;}"
+          # Only SDK package names are printed, never source: safe for a public log.
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          echo "Android SDK root: ${SDK:-<unset>}"
+          ls "${SDK}/platforms" 2>/dev/null || echo "(no platforms directory)"
+          if [ -n "$SDK" ] && [ -d "$SDK/platforms/$PLATFORM_DIR" ]; then
+            echo "$PLATFORM already present."
+            exit 0
+          fi
+          if ! command -v sdkmanager >/dev/null 2>&1; then
+            # Not fatal: AGP can still auto-download the platform during the build.
+            echo "sdkmanager not on PATH; leaving it to AGP to fetch $PLATFORM."
+            exit 0
+          fi
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          if ! sdkmanager --install "$PLATFORM" >/dev/null 2>&1; then
+            echo "Could not install $PLATFORM. Either the package does not exist for this SDK version, or the runner cannot reach dl.google.com." >&2
+            exit 1
+          fi
+          echo "Installed $PLATFORM."
+
+      - name: Build the unsigned Android APK
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          VERSION_CODE: ${{ steps.validate.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/android-build.log"
+          if [ "$CHANNEL" = "staging" ]; then
+            GRADLE_TASK=":app:assembleStagingRelease"
+            FLAVOR="staging"
+          else
+            GRADLE_TASK=":app:assembleProdRelease"
+            FLAVOR="prod"
+          fi
+          if ! ./phantom-android/gradlew --no-daemon -p phantom-android "$GRADLE_TASK" \
+              -PphantomSkipSigning=true \
+              "-PphantomVersionName=$VERSION" \
+              "-PphantomVersionCode=$VERSION_CODE" > "$LOG" 2>&1; then
+            # Report only a fixed category, never the log itself: the log can contain private
+            # source paths because the release repository may be public.
+            REASON="unrecognised failure"
+            if grep -qi "licences have not been accepted" "$LOG"; then
+              REASON="an Android SDK licence is not accepted"
+            elif grep -qiE "Failed to find package|Could not find .*platform" "$LOG"; then
+              REASON="the required Android SDK platform is unavailable"
+            elif grep -qiE "keystore|Keystore was tampered|SigningConfig" "$LOG"; then
+              REASON="a signing configuration problem"
+            elif grep -qiE "Could not resolve|Could not download|Connection refused" "$LOG"; then
+              REASON="dependency resolution failed (network or repository access)"
+            elif grep -qiE "Unsupported class file major version|invalid source release" "$LOG"; then
+              REASON="JDK version mismatch"
+            fi
+            rm -f "$LOG"
+            echo "Android build failed: ${REASON}. Output suppressed: private source must not appear in public logs." >&2
+            exit 1
+          fi
+          rm -f "$LOG"
+
+          # assembleStagingRelease / assembleProdRelease write under apk/<flavor>/release. The
+          # fallback keeps a renamed output directory from failing the run silently.
+          APK="$(find "phantom-android/app/build/outputs/apk/${FLAVOR}/release" -maxdepth 1 -type f -name '*.apk' 2>/dev/null | sort | head -1 || true)"
+          if [ -z "$APK" ]; then
+            APK="$(find "phantom-android/app/build/outputs/apk" -type f -path "*/${FLAVOR}/release/*.apk" 2>/dev/null | sort | head -1 || true)"
+          fi
+          if [ -z "$APK" ]; then
+            echo "Android build produced no APK for the ${FLAVOR} release variant." >&2
+            exit 1
+          fi
+          cp "$APK" "$RUNNER_TEMP/phantom-android-unsigned.apk"
+          echo "Produced unsigned APK from $(basename "$APK")."
+
+      - name: Locate the Android SDK signing tools
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          echo "Android SDK root: ${SDK:-<unset>}"
+          find_tool() { find "$SDK/build-tools" -maxdepth 2 -name "$1" -type f 2>/dev/null | sort -V | tail -1; }
+          APKSIGNER="$(find_tool apksigner || true)"
+          ZIPALIGN="$(find_tool zipalign || true)"
+          if [ -z "$APKSIGNER" ] || [ -z "$ZIPALIGN" ]; then
+            if command -v sdkmanager >/dev/null 2>&1; then
+              yes | sdkmanager --licenses >/dev/null 2>&1 || true
+              sdkmanager --install "build-tools;36.0.0" >/dev/null 2>&1 || true
+              APKSIGNER="$(find_tool apksigner || true)"
+              ZIPALIGN="$(find_tool zipalign || true)"
+            fi
+          fi
+          if [ -z "$APKSIGNER" ] || [ -z "$ZIPALIGN" ]; then
+            echo "apksigner or zipalign not found. Install Android SDK build-tools on the runner." >&2
+            exit 1
+          fi
+          {
+            echo "APKSIGNER=$APKSIGNER"
+            echo "ZIPALIGN=$ZIPALIGN"
+          } >> "$GITHUB_ENV"
+          echo "Using $APKSIGNER"
+
+      - name: Sign, verify, and checksum the APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          VERSION_CODE: ${{ steps.validate.outputs.version_code }}
+          SOURCE_REF: ${{ steps.validate.outputs.source_ref }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="$RUNNER_TEMP/phantom-upload-key.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+
+          UNSIGNED="$RUNNER_TEMP/phantom-android-unsigned.apk"
+          if [ ! -f "$UNSIGNED" ]; then
+            rm -f "$KEYSTORE"
+            echo "No unsigned APK was produced by the build job." >&2
+            exit 1
+          fi
+
+          # Alignment must be correct BEFORE signing, because re-aligning afterwards would
+          # invalidate the signature. AGP already aligns its output, so this only asserts it.
+          if ! "$ZIPALIGN" -c -P 16 -v 4 "$UNSIGNED" >/dev/null 2>&1; then
+            rm -f "$KEYSTORE"
+            echo "The unsigned APK is not 16 KB page aligned; refusing to sign it." >&2
+            exit 1
+          fi
+
+          ASSET_NAME="Phantom-Android-${VERSION}.apk"
+          OUT="$RUNNER_TEMP/$ASSET_NAME"
+          # Passwords are read from the environment so they never appear in a command line.
+          if ! "$APKSIGNER" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "${KEY_ALIAS:-upload}" \
+              --ks-pass env:STORE_PASSWORD \
+              --key-pass env:KEY_PASSWORD \
+              --out "$OUT" "$UNSIGNED" > "$RUNNER_TEMP/sign.log" 2>&1; then
+            rm -f "$RUNNER_TEMP/sign.log" "$KEYSTORE"
+            echo "Signing failed. Check the keystore, its passwords, and ANDROID_KEY_ALIAS." >&2
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/sign.log"
+
+          # Prints the signing certificate, which ships inside the APK anyway: not a secret.
+          "$APKSIGNER" verify --print-certs "$OUT"
+
+          rm -f "$KEYSTORE" "$UNSIGNED"
+
+          SOURCE_SHA="$(git -C phantom-android rev-parse HEAD)"
+          if ! grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA"; then
+            echo "Could not resolve the checked-out Android commit SHA." >&2
+            exit 1
+          fi
+
+          SHA256="$(sha256sum "$OUT" | awk '{print $1}')"
+          SIZE="$(stat -c '%s' "$OUT")"
+          KEY="v2/android/${VERSION}/${ASSET_NAME}"
+          SIDECAR_KEY="${KEY}.sha256"
+
+          jq -n \
+            --arg channel "$CHANNEL" \
+            --arg version "$VERSION" \
+            --argjson versionCode "$VERSION_CODE" \
+            --arg assetName "$ASSET_NAME" \
+            --arg key "$KEY" \
+            --arg sidecarKey "$SIDECAR_KEY" \
+            --arg sha256 "$SHA256" \
+            --argjson sizeBytes "$SIZE" \
+            --arg sourceRef "$SOURCE_REF" \
+            --arg sourceSha "$SOURCE_SHA" \
+            '{
+              channel: $channel,
+              version: $version,
+              versionCode: $versionCode,
+              platform: "android",
+              assetName: $assetName,
+              key: $key,
+              sidecarKey: $sidecarKey,
+              sha256: $sha256,
+              sizeBytes: $sizeBytes,
+              sourceRef: $sourceRef,
+              sourceSha: $sourceSha,
+              releaseTag: ""
+            }' > "$RUNNER_TEMP/android-release-metadata.json"
+
+          {
+            echo "sha256=$SHA256"
+            echo "size=$SIZE"
+            echo "source_sha=$SOURCE_SHA"
+            echo "asset_name=$ASSET_NAME"
+            echo "key=$KEY"
+            echo "sidecar_key=$SIDECAR_KEY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Summarize the Android build
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          VERSION_CODE: ${{ steps.validate.outputs.version_code }}
+          ASSET_NAME: ${{ steps.sign.outputs.asset_name }}
+          SHA256: ${{ steps.sign.outputs.sha256 }}
+          SIZE: ${{ steps.sign.outputs.size }}
+        run: |
+          {
+            echo "### Android ${CHANNEL} build"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION} (versionCode ${VERSION_CODE}) |"
+            echo "| Asset | ${ASSET_NAME} |"
+            echo "| Size | ${SIZE} bytes |"
+            echo "| SHA-256 | ${SHA256} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the signed APK for the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: |
+            ${{ runner.temp }}/${{ steps.sign.outputs.asset_name }}
+            ${{ runner.temp }}/android-release-metadata.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # ---------------------------------------------------------------------------------------------
+  # Publish: the only job with R2 credentials. The asset and sidecar are immutable; the manifest
+  # is mutable and is written last.
+  # ---------------------------------------------------------------------------------------------
+  publish:
+    name: Upload assets and publish manifest
+    needs: [android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.channel == 'prod' && 'production' || 'staging' }}
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Check out the release repo for the manifest tool
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the signed APK and build metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: ${{ runner.temp }}/release
+
+      - name: Upload the immutable assets, verify them, then publish the manifest
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          fail() {
+            echo "$*" >&2
+            exit 1
+          }
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          META_DIR="$RUNNER_TEMP/release"
+          META="$META_DIR/android-release-metadata.json"
+          [ -f "$META" ] || fail "The Android build metadata artifact is missing."
+
+          VERSION="$(jq -r '.version // empty' "$META")"
+          VERSION_CODE="$(jq -r '.versionCode // empty' "$META")"
+          ASSET_NAME="$(jq -r '.assetName // empty' "$META")"
+          KEY="$(jq -r '.key // empty' "$META")"
+          SIDECAR_KEY="$(jq -r '.sidecarKey // empty' "$META")"
+          SOURCE_REF="$(jq -r '.sourceRef // empty' "$META")"
+          SOURCE_SHA="$(jq -r '.sourceSha // empty' "$META")"
+          EXPECTED_SHA="$(jq -r '.sha256 // empty' "$META")"
+          EXPECTED_SIZE="$(jq -r '.sizeBytes // empty' "$META")"
+
+          [ "$(jq -r '.channel // empty' "$META")" = "$CHANNEL" ] || fail "The build metadata is for the wrong channel."
+          [ "$VERSION" = "$INPUT_VERSION" ] || fail "The build metadata is for version '${VERSION}', not '${INPUT_VERSION}'."
+          [ "$VERSION_CODE" = "$INPUT_VERSION_CODE" ] || fail "The build metadata is for versionCode '${VERSION_CODE}', not '${INPUT_VERSION_CODE}'."
+          [ "$(jq -r '.platform // empty' "$META")" = "android" ] || fail "The build metadata is for the wrong platform."
+          [ "$ASSET_NAME" = "Phantom-Android-${VERSION}.apk" ] || fail "The build metadata contains an unexpected asset name."
+          [ "$KEY" = "v2/android/${VERSION}/${ASSET_NAME}" ] || fail "The build metadata contains an unexpected asset key."
+          [ "$SIDECAR_KEY" = "${KEY}.sha256" ] || fail "The build metadata contains an unexpected sidecar key."
+          [ -n "$SOURCE_REF" ] || fail "The build metadata is missing the source ref."
+          grep -Eq '^[0-9a-f]{40}$' <<< "$SOURCE_SHA" || fail "The build metadata contains an invalid source SHA."
+          grep -Eq '^[1-9][0-9]*$' <<< "$VERSION_CODE" || fail "The build metadata contains an invalid versionCode."
+          grep -Eq '^[0-9a-f]{64}$' <<< "$EXPECTED_SHA" || fail "The build metadata has an invalid SHA-256."
+          grep -Eq '^[1-9][0-9]*$' <<< "$EXPECTED_SIZE" || fail "The build metadata has an invalid size."
+
+          [ -n "${R2_ACCOUNT_ID:-}" ] || fail "R2_ACCOUNT_ID is not configured in the ${CHANNEL} environment."
+          [ -n "${R2_BUCKET:-}" ] || fail "R2_BUCKET is not configured in the ${CHANNEL} environment."
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || fail "R2_ACCESS_KEY_ID is not configured in the ${CHANNEL} environment."
+          [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || fail "R2_SECRET_ACCESS_KEY is not configured in the ${CHANNEL} environment."
+          [ "$R2_BUCKET" = "$EXPECTED_BUCKET" ] || fail "R2_BUCKET is not the ${CHANNEL} bucket. Check the ${CHANNEL} environment secrets."
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          if ! grep -q -- '--if-none-match' <<< "$(aws s3api put-object help 2>&1 || true)"; then
+            fail "The AWS CLI on this runner does not support --if-none-match; update the AWS CLI v2 installation."
+          fi
+
+          r2_state() {
+            local key="$1" err="$WORK/r2-head.err"
+            if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>"$err"; then
+              printf 'present'
+              return 0
+            fi
+            if grep -qiE '(404|not found|nosuchkey|does not exist)' "$err"; then
+              printf 'missing'
+              return 0
+            fi
+            echo "R2 HEAD failed for ${key}:" >&2
+            cat "$err" >&2
+            return 1
+          }
+
+          # Immutable keys: never overwrite, even with identical bytes. A failed run that already
+          # uploaded one of these objects consumes the version; publish a new version instead.
+          STATE="$(r2_state "$KEY")" || fail "Could not check whether the asset already exists in R2."
+          [ "$STATE" = "missing" ] || fail "Immutable object already exists: ${KEY}. Refusing to overwrite it; publish a new version."
+          STATE="$(r2_state "$SIDECAR_KEY")" || fail "Could not check whether the sidecar already exists in R2."
+          [ "$STATE" = "missing" ] || fail "Immutable object already exists: ${SIDECAR_KEY}. Refusing to overwrite it; publish a new version."
+
+          APK="$META_DIR/$ASSET_NAME"
+          [ -f "$APK" ] || fail "The signed Android APK artifact is missing."
+
+          ACTUAL_SHA="$(sha256sum "$APK" | awk '{print $1}')"
+          ACTUAL_SIZE="$(stat -c '%s' "$APK")"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || fail "The downloaded APK SHA-256 does not match the build metadata."
+          [ "$ACTUAL_SIZE" = "$EXPECTED_SIZE" ] || fail "The downloaded APK size does not match the build metadata."
+
+          # Generate the manifest before uploading immutable objects: this is where the current
+          # R2 manifest is read, other platforms are preserved, and a channel mismatch or a
+          # downgrade is rejected. The file itself is uploaded only after both objects verify.
+          MANIFEST="$WORK/latest.json"
+          NOTES="Android APK from ${SOURCE_REF} (${SOURCE_SHA:0:12}) for the ${CHANNEL} channel."
+          node scripts/make-manifest.mjs \
+            --channel "$CHANNEL" \
+            --version "$VERSION" \
+            --version-code "$VERSION_CODE" \
+            --platform android \
+            --key "$KEY" \
+            --sha256 "$EXPECTED_SHA" \
+            --size "$EXPECTED_SIZE" \
+            --repo "$ANDROID_REPOSITORY" \
+            --git-sha "$SOURCE_SHA" \
+            --notes "$NOTES" \
+            --bucket "$R2_BUCKET" \
+            --endpoint "$R2_ENDPOINT" \
+            --manifest-key "$MANIFEST_KEY" \
+            --out "$MANIFEST"
+
+          echo "Uploading ${ASSET_NAME} (${ACTUAL_SIZE} bytes, sha256 ${ACTUAL_SHA})."
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$KEY" \
+            --body "$APK" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/vnd.android.package-archive \
+            --metadata "sha256=${EXPECTED_SHA}" \
+            --if-none-match "*" \
+            >/dev/null; then
+            fail "R2 rejected the conditional asset upload. The object may already exist; immutable keys are never overwritten."
+          fi
+
+          ASSET_HEAD="$(aws s3api head-object --bucket "$R2_BUCKET" --key "$KEY" \
+            --endpoint-url "$R2_ENDPOINT" --output json)"
+          HEAD_SIZE="$(jq -r '.ContentLength // empty' <<<"$ASSET_HEAD")"
+          HEAD_SHA="$(jq -r '.Metadata.sha256 // empty' <<<"$ASSET_HEAD")"
+          [ "$HEAD_SIZE" = "$EXPECTED_SIZE" ] || fail "R2 reports size ${HEAD_SIZE} for the asset; expected ${EXPECTED_SIZE}."
+          [ "$HEAD_SHA" = "$EXPECTED_SHA" ] || fail "R2 reports a different sha256 metadata value for the asset."
+          echo "Verified asset HEAD: size=${HEAD_SIZE} sha256=${HEAD_SHA}"
+
+          SIDECAR_FILE="$WORK/${ASSET_NAME}.sha256"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$ASSET_NAME" > "$SIDECAR_FILE"
+          SIDECAR_SHA="$(sha256sum "$SIDECAR_FILE" | awk '{print $1}')"
+          SIDECAR_SIZE="$(stat -c '%s' "$SIDECAR_FILE")"
+
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$SIDECAR_KEY" \
+            --body "$SIDECAR_FILE" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type text/plain \
+            --metadata "sha256=${SIDECAR_SHA}" \
+            --if-none-match "*" \
+            >/dev/null; then
+            fail "R2 rejected the conditional sidecar upload. The object may already exist; immutable keys are never overwritten."
+          fi
+
+          SIDE_HEAD="$(aws s3api head-object --bucket "$R2_BUCKET" --key "$SIDECAR_KEY" \
+            --endpoint-url "$R2_ENDPOINT" --output json)"
+          SIDE_HEAD_SIZE="$(jq -r '.ContentLength // empty' <<<"$SIDE_HEAD")"
+          SIDE_HEAD_SHA="$(jq -r '.Metadata.sha256 // empty' <<<"$SIDE_HEAD")"
+          [ "$SIDE_HEAD_SIZE" = "$SIDECAR_SIZE" ] || fail "R2 reports the wrong size for the sidecar."
+          [ "$SIDE_HEAD_SHA" = "$SIDECAR_SHA" ] || fail "R2 reports a different sha256 metadata value for the sidecar."
+
+          DOWNLOADED_SIDECAR="$WORK/downloaded.sha256"
+          aws s3api get-object --bucket "$R2_BUCKET" --key "$SIDECAR_KEY" \
+            --endpoint-url "$R2_ENDPOINT" "$DOWNLOADED_SIDECAR" >/dev/null
+          cmp -s "$SIDECAR_FILE" "$DOWNLOADED_SIDECAR" || fail "The uploaded sidecar does not match the expected checksum file."
+          echo "Verified sidecar HEAD and contents."
+
+          if ! aws s3api put-object \
+            --bucket "$R2_BUCKET" \
+            --key "$MANIFEST_KEY" \
+            --body "$MANIFEST" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/json \
+            --cache-control "no-store" \
+            >/dev/null; then
+            fail "Could not upload ${MANIFEST_KEY}."
+          fi
+
+          UPLOADED_MANIFEST="$WORK/uploaded-latest.json"
+          aws s3api get-object --bucket "$R2_BUCKET" --key "$MANIFEST_KEY" \
+            --endpoint-url "$R2_ENDPOINT" "$UPLOADED_MANIFEST" >/dev/null
+          cmp -s "$MANIFEST" "$UPLOADED_MANIFEST" || fail "The manifest read back from R2 does not match the file just uploaded."
+          jq -e \
+            --arg channel "$CHANNEL" \
+            --arg version "$VERSION" \
+            --arg key "$KEY" \
+            --arg sha "$EXPECTED_SHA" \
+            --argjson size "$EXPECTED_SIZE" \
+            --argjson versionCode "$VERSION_CODE" \
+            '.schemaVersion == 1
+              and .channel == $channel
+              and .platforms.android.version == $version
+              and .platforms.android.versionCode == $versionCode
+              and .platforms.android.key == $key
+              and .platforms.android.sha256 == $sha
+              and .platforms.android.sizeBytes == $size' \
+            "$UPLOADED_MANIFEST" >/dev/null || fail "The uploaded manifest does not describe this release."
+
+          {
+            echo "### ${CHANNEL} Android release published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | ${VERSION} (versionCode ${VERSION_CODE}) |"
+            echo "| Asset | ${KEY} |"
+            echo "| Sidecar | ${SIDECAR_KEY} |"
+            echo "| Size | ${EXPECTED_SIZE} bytes |"
+            echo "| SHA-256 | ${EXPECTED_SHA} |"
+            echo "| Manifest | ${MANIFEST_KEY} (written last) |"
+          } >> "$GITHUB_STEP_SUMMARY"

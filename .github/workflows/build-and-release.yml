@@ -1,4 +1,4 @@
-name: Build and release desktop apps
+name: Build and Release apps
 
 # Runs in phantom-interview/phantom-release (public). The private source repo is checked out
 # read-only, built, and only compiled outputs are attached to releases. There are two channels:

@@ -1,8 +1,9 @@
 # v2 release channel — Cloudflare R2
 
-The `v2` branch is the v2 release pipeline. `main` remains the v1 pipeline. R2 + `v2/latest.json`
-are the runtime contract; the workflows do **not** create GitHub Releases and the clients do not
-read them.
+The `v2` branch is the v2 release pipeline. `main` remains the v1 pipeline. For the R2 release
+workflows, R2 + `v2/latest.json` are the runtime contract; they do **not** create GitHub Releases
+and the clients do not read them. (The separate unified `build-and-release.yml` still creates
+GitHub Releases for desktop and Android; it is not part of the R2 path.)
 
 ## Buckets (private)
 
@@ -21,6 +22,7 @@ v2/windows/<version>/Phantom-Windows-x64-<version>.zip
 v2/windows/<version>/Phantom-Windows-x64-<version>.zip.sha256
 v2/macos/<version>/Phantom-macOS-<version>.zip
 v2/android/<version>/Phantom-Android-<version>.apk
+v2/android/<version>/Phantom-Android-<version>.apk.sha256
 ```
 
 - versioned keys are immutable; CI uses `If-None-Match: *` and fails if an object already exists;
@@ -34,10 +36,15 @@ v2/android/<version>/Phantom-Android-<version>.apk
 | --- | --- | --- | --- |
 | `release-staging.yml` | push to `v2`; tag `v2-staging-*`; manual | tag, required input, or auto-advance on push | environment `staging` (no reviewers) |
 | `release-prod.yml` | tag `v2-prod-*`; manual | tag or required input, clean SemVer only | environment `production` (reviewers) |
+| `release-android-staging.yml` | manual | required `version` and `version_code` inputs | `android-staging` (signing) + `staging` (R2) |
+| `release-android-prod.yml` | manual | required `version` and `version_code` inputs, clean SemVer only | `android-prod` (signing) + `production` (R2/approval) |
 
-Both workflows use `permissions: contents: read`, a per-channel concurrency group
+The two Android wrappers are thin callers of `_release-android.yml` (`workflow_call`). The Windows
+workflows above are unchanged.
+
+Both Windows workflows use `permissions: contents: read`, a per-channel concurrency group
 (`release-staging` / `release-prod`) with `cancel-in-progress: false`, and no GitHub Release API
-calls.
+calls. The Android wrappers use `release-android-staging` / `release-android-prod` the same way.
 
 ### Staging versions
 
@@ -54,8 +61,10 @@ calls.
 
 - `v2-prod-1.5.0` → `1.5.0`. Only clean `X.Y.Z`; `-rc.1`, `+build`, and `X.Y` are rejected.
 - Manual dispatch requires `version`.
-- The `publish` job is the only job in the `production` environment. Required reviewers approve
-  that job before any R2 write; the read-only build runs first and has no R2 credentials.
+- For the Windows workflow, the `publish` job is the only job in the `production` environment.
+  Required reviewers approve that job before any R2 write; the read-only build runs first and has no
+  R2 credentials. Android production uses `android-prod` for signing and `production` for the R2
+  publish.
 
 ## Build
 
@@ -89,16 +98,39 @@ The zip and a small `windows-release-metadata.json` are uploaded as a GitHub Act
 (`windows-release`, 7-day retention) so the publish job can re-verify them. This is internal to the
 run, not a runtime download dependency.
 
+### Android
+
+The Android source is `tapas-patra/phantom-android`, checked out read-only at `source_ref` (default
+`main`) into `phantom-android`. `_release-android.yml` builds and signs it in one job because both
+steps need the same per-channel environment:
+
+```
+./phantom-android/gradlew --no-daemon -p phantom-android :app:assembleStagingRelease \
+  -PphantomSkipSigning=true \
+  -PphantomVersionName=<version> \
+  -PphantomVersionCode=<version_code>
+```
+
+Use `:app:assembleProdRelease` for prod. The job sets up JDK 21, Gradle (wrapper), and Android SDK
+platform `platforms;android-36.1`. Signing is the same `apksigner` sequence as the unified
+workflow's `android-sign` job: decode `ANDROID_KEYSTORE_BASE64`, assert the APK is 16 KB
+`zipalign`-aligned, sign with `--ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD`, then
+`apksigner verify --print-certs`. The signed APK and `android-release-metadata.json` are uploaded as
+the `android-release` artifact; the build log is suppressed because the Android source is private.
+
+`version_code` is required and must be positive and at most `2100000000`. It is written into the
+`platforms.android` manifest entry so clients can compare upgrade codes without parsing the APK.
+
 ## Publish order
 
 The publish job is the only job that writes to R2 (the staging plan job can read the manifest to
-auto-version a push). It performs, in order:
+auto-version a push). It performs, in order (Windows zip and Android APK alike):
 
-1. verify the downloaded zip's size and SHA-256 against the build metadata;
+1. verify the downloaded asset's size and SHA-256 against the build metadata;
 2. `HEAD` the asset and sidecar keys; fail if either exists;
 3. generate the manifest (read the current `v2/latest.json`, preserve other platforms, reject a
-   channel mismatch or downgrade); no R2 write happens here;
-4. upload the zip with `If-None-Match: *` and `x-amz-meta-sha256`;
+   channel mismatch or downgrade; Android also passes `--version-code`); no R2 write happens here;
+4. upload the asset with `If-None-Match: *` and `x-amz-meta-sha256`;
 5. `HEAD` the asset and compare `ContentLength` + `Metadata.sha256`;
 6. upload `<asset>.sha256` with `If-None-Match: *`, then `HEAD` and `GET` it to verify;
 7. upload `v2/latest.json` **last**, then `GET` it and compare bytes.
@@ -139,9 +171,9 @@ aws s3api put-object \
 pointless upload; the conditional PUT still wins a race. The workflow checks that the installed AWS CLI
 supports `put-object --if-none-match`.
 
-There is no multi-object transaction in S3/R2. If a run dies after uploading the zip but before the
+There is no multi-object transaction in S3/R2. If a run dies after uploading the asset but before the
 manifest, the version is **consumed**: publish a new version. Do not delete and reuse an immutable
-key. Use **Re-run failed jobs** (the plan artifact pins the version), not **Re-run all jobs** after a
+key. Use **Re-run failed jobs** (the plan/artifact pins the version), not **Re-run all jobs** after a
 partial publish.
 
 ## Manifest
@@ -165,10 +197,24 @@ partial publish.
       "minimumVersion": "0.0.0",
       "mandatory": false,
       "notes": "Windows x64 build from main (…) for the staging channel."
+    },
+    "android": {
+      "version": "1.5.0-rc.1",
+      "versionCode": 15001,
+      "key": "v2/android/1.5.0-rc.1/Phantom-Android-1.5.0-rc.1.apk",
+      "sha256": "<64 hex>",
+      "sizeBytes": 23456789,
+      "minimumVersion": "0.0.0",
+      "mandatory": false,
+      "notes": "Android APK from main (…) for the staging channel."
     }
   }
 }
 ```
+
+`platforms.android` always includes `versionCode`; other platform entries are unchanged. If a
+manifest contains both, the Android workflow rewrites only `platforms.android` and preserves the
+Windows entry (and vice versa).
 
 `git.tag` is the release tag that triggered the run (`v2-staging-*` / `v2-prod-*`), or empty for a
 manual/automatic release; `git.repo` and `git.sha` identify the built source. `minimumVersion`
@@ -200,21 +246,50 @@ node scripts/make-manifest.mjs \
 Use `--input existing.json` instead of `--bucket`/`--endpoint` for offline tests. `--help` lists
 every option.
 
+Android calls add `--version-code` (required for `--platform android`, rejected for other platforms):
+
+```bash
+node scripts/make-manifest.mjs \
+  --channel staging \
+  --version 1.5.0-rc.1 \
+  --version-code 15001 \
+  --platform android \
+  --key v2/android/1.5.0-rc.1/Phantom-Android-1.5.0-rc.1.apk \
+  --sha256 "$SHA256" \
+  --size "$SIZE" \
+  --repo tapas-patra/phantom-android \
+  --git-sha "$SOURCE_SHA" \
+  --notes "Android APK" \
+  --bucket "$R2_BUCKET" \
+  --endpoint "$R2_ENDPOINT" \
+  --out latest.json
+```
+
+`node --test scripts/make-manifest.test.mjs` covers the versionCode validation and entry.
+
 ## Setup
 
 ### GitHub Environments
 
-Create both environments in the release repository:
+Create these environments in the release repository:
 
-- `staging`: no required reviewers (a push to `v2` publishes without approval).
-- `production`: required reviewers; this gates the only job that can write the prod bucket.
+- `staging`: no required reviewers (a push to `v2` publishes Windows without approval); also used by
+  the Android staging publish job for its R2 credentials.
+- `production`: required reviewers; used by the Windows prod publish job and the Android prod publish
+  job, and gates every prod R2 write.
+- `android-staging`: Android staging signing keystore; no required reviewers.
+- `android-prod`: Android production signing keystore; add required reviewers to gate the prod
+  build/sign job.
 
-The staging workflow's plan job also uses `staging` because a push auto-versions from the R2
-manifest. If a protection rule is added to `staging`, expect a second approval.
+The Windows staging workflow's plan job also uses `staging` because a push auto-versions from the R2
+manifest. If a protection rule is added to `staging`, expect a second approval. A production Android
+release can therefore require approval on both `android-prod` (build/sign) and `production`
+(publish); put reviewers on whichever gate you need.
 
 ### Secrets
 
-Environment secrets (separate values per environment; never repository secrets):
+Environment secrets (separate values per environment; never repository secrets). The R2 set lives in
+`staging` / `production`:
 
 ```
 R2_ACCOUNT_ID
@@ -228,17 +303,30 @@ R2_BUCKET
 | `staging` | `phantom-release-staging` |
 | `production` | `phantom-release-prod` |
 
+The Android signing set lives in `android-staging` / `android-prod`:
+
+```
+ANDROID_KEYSTORE_BASE64
+ANDROID_KEYSTORE_PASSWORD
+ANDROID_KEY_PASSWORD
+ANDROID_KEY_ALIAS        # optional, defaults to "upload"
+```
+
+`ANDROID_KEYSTORE_BASE64` is the base64-encoded upload keystore for that channel's applicationId
+(`com.phantom.companion` for prod, the staging id for staging). Staging and prod must not share a
+signing key.
+
 Repository secret:
 
 ```
 PRIVATE_REPO_TOKEN
 ```
 
-A fine-grained token with **Contents: Read-only** on
-`phantom-interview/phantom-windows-app`, used only by `actions/checkout` and the plan job's `gh api`
+A fine-grained token with **Contents: Read-only** on `phantom-interview/phantom-windows-app` and
+`tapas-patra/phantom-android`, used only by `actions/checkout` and the Windows plan job's `gh api`
 lookup. It is not stored in the environments.
 
-The workflow asserts that `R2_BUCKET` is the expected bucket for its channel, so copying the
+The workflows assert that `R2_BUCKET` is the expected bucket for their channel, so copying the
 staging secrets into production (or vice versa) fails before any upload.
 
 ### Cloudflare R2 API token
@@ -262,13 +350,22 @@ gh workflow run release-staging.yml --ref v2 -f version=1.5.0-rc.1 -f source_ref
 # Production (waits for the production environment approval)
 gh workflow run release-prod.yml --ref v2 -f version=1.5.0
 
-# Tag-driven
+# Android staging (explicit version and versionCode)
+gh workflow run release-android-staging.yml --ref v2 \
+  -f version=1.5.0-rc.1 -f version_code=15001
+
+# Android production (waits for android-prod / production approval when configured)
+gh workflow run release-android-prod.yml --ref v2 \
+  -f version=1.5.0 -f version_code=15002 -f source_ref=main
+
+# Tag-driven Windows releases
 git tag v2-staging-1.5.0-rc.1 <sha> && git push origin v2-staging-1.5.0-rc.1
 git tag v2-prod-1.5.0 <sha> && git push origin v2-prod-1.5.0
 ```
 
 The workflows never create tags or releases (`contents: read`). The tag is only a version/trigger
-selector; the manifest records the Windows source commit, not the release-repo commit.
+selector; the manifest records the built source commit (Windows or Android), not the release-repo
+commit. The Android workflows are manual only: they have no tag or push trigger.
 
 ## Verify
 
@@ -280,8 +377,14 @@ aws s3api head-object --bucket "$R2_BUCKET" \
   --endpoint-url "$R2_ENDPOINT" \
   --query '{size:ContentLength,sha256:Metadata.sha256,etag:ETag}'
 
+aws s3api head-object --bucket "$R2_BUCKET" \
+  --key "v2/android/1.5.0-rc.1/Phantom-Android-1.5.0-rc.1.apk" \
+  --endpoint-url "$R2_ENDPOINT" \
+  --query '{size:ContentLength,sha256:Metadata.sha256,etag:ETag}'
+
 aws s3api get-object --bucket "$R2_BUCKET" --key v2/latest.json \
-  --endpoint-url "$R2_ENDPOINT" /tmp/latest.json >/dev/null && jq . /tmp/latest.json
+  --endpoint-url "$R2_ENDPOINT" /tmp/latest.json >/dev/null \
+  && jq '.platforms.android | {version, versionCode, key, sizeBytes}' /tmp/latest.json
 ```
 
 Do not print credentials. AWS CLI reads them from the standard environment variables; the workflows
@@ -292,10 +395,7 @@ map `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY` to `AWS_ACCESS_KEY_ID`/`AWS_SECRET
 
 - **macOS**: no build/notarization job. A future `macos` job must produce
   `Phantom-macOS-<version>.zip`, upload it to `v2/macos/<version>/…`, verify it, and call
-  `make-manifest.mjs --platform macos`. The disabled job in each workflow is the placeholder.
-- **Android**: no build/signing job. A future `android` job must produce and sign
-  `Phantom-Android-<version>.apk`, upload it to `v2/android/<version>/…`, verify it, and call
-  `make-manifest.mjs --platform android`.
+  `make-manifest.mjs --platform macos`. The disabled job in each Windows workflow is the placeholder.
 - **Windows installer**: there is no installer project in the v2 Windows repo yet. The portable
   zip is published until one exists (the installer will need a name, an R2 key, and a manifest
   entry).

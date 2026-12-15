@@ -1,0 +1,46 @@
+name: Release Android staging (R2)
+
+# Thin wrapper around the reusable Android release workflow. The version and versionCode are
+# explicit because every run publishes one immutable R2 key set; there is no auto-advance.
+#
+# Signing uses the `android-staging` environment; the R2 upload uses `staging`. Neither requires
+# reviewers. The exact object key is:
+#   v2/android/<version>/Phantom-Android-<version>.apk
+# plus a `.sha256` sidecar, and v2/latest.json is written last.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer to publish, for example 1.5.0-rc.1."
+        required: true
+        type: string
+      version_code:
+        description: "Positive Android versionCode. Must be greater than every previously shipped code."
+        required: true
+        type: number
+      source_ref:
+        description: "Branch, tag, or commit SHA in tapas-patra/phantom-android."
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+# One staging Android release at a time. Publishing is a read-modify-write of v2/latest.json, and
+# cancelling mid-publish could leave a half-updated channel. Prod uses its own group.
+concurrency:
+  group: release-android-staging
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Staging Android release
+    uses: ./.github/workflows/_release-android.yml
+    with:
+      channel: staging
+      version: ${{ inputs.version }}
+      version_code: ${{ inputs.version_code }}
+      source_ref: ${{ inputs.source_ref }}
+    secrets: inherit
