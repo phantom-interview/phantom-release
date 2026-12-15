@@ -74,6 +74,8 @@ concurrency:
 
 env:
   PRIVATE_REPOSITORY: tapas-patra/Phantom
+  # Separate v2 Android repo. Override here if the owner/name differs.
+  ANDROID_REPOSITORY: tapas-patra/phantom-android
   # Used only when the private repo's default branch cannot be read from the API. The real
   # default branch is resolved at run time, so a rename upstream needs no edit here.
   PRIVATE_SOURCE_REF_FALLBACK: master
@@ -569,6 +571,7 @@ jobs:
             echo "source_ref=$(jq -r .sourceRef "$PLAN")"
             echo "source_sha=$(jq -r .sourceSha "$PLAN")"
             echo "version_code=$(jq -r .versionCode "$PLAN")"
+            echo "channel=$(jq -r .channel "$PLAN")"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out private source (read-only)
@@ -578,6 +581,16 @@ jobs:
           repository: ${{ env.PRIVATE_REPOSITORY }}
           ref: ${{ steps.plan.outputs.source_ref }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Check out the v2 Android source
+        if: steps.plan.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ANDROID_REPOSITORY }}
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: phantom-android
           persist-credentials: false
 
       - name: Refuse to build if local env files were committed
@@ -642,7 +655,9 @@ jobs:
         run: |
           set -euo pipefail
           LOG="$RUNNER_TEMP/android-build.log"
-          if ! ./phantom-companion-android/gradlew --no-daemon -p phantom-companion-android :app:assembleRelease \
+          VARIANT="Prod"
+          if [ "${{ steps.plan.outputs.channel }}" = "staging" ]; then VARIANT="Staging"; fi
+          if ! ./phantom-android/gradlew --no-daemon -p phantom-android ":app:assemble${VARIANT}Release" \
               "-PphantomVersionName=$PHANTOM_VERSION_NAME" \
               "-PphantomVersionCode=$PHANTOM_VERSION_CODE" \
               -PphantomSkipSigning=true > "$LOG" 2>&1; then
@@ -665,7 +680,7 @@ jobs:
             exit 1
           fi
           rm -f "$LOG"
-          APK="$(find phantom-companion-android/app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -1 || true)"
+          APK="$(find phantom-android/app/build/outputs/apk -path '*/release/*.apk' -name '*.apk' 2>/dev/null | head -1 || true)"
           if [ -z "$APK" ]; then
             echo "Android build produced no APK." >&2
             exit 1
@@ -689,9 +704,9 @@ jobs:
     needs: [version, android-build]
     if: ${{ needs.version.outputs.build_android != 'false' }}
     runs-on: ubuntu-latest
-    # The signing key stays behind the protected environment in both channels: signing is the
-    # risky step regardless of whether the artifact is beta or production.
-    environment: android-release
+    # Separate protected environments and keystores per app: staging has its own applicationId
+    # (`com.phantom.companion.staging`), so it must not share the production signing key.
+    environment: ${{ needs.version.outputs.channel == 'prod' && 'android-prod' || 'android-staging' }}
     steps:
       - name: Download the release plan
         uses: actions/download-artifact@v4
@@ -723,7 +738,7 @@ jobs:
           set -euo pipefail
           # Named explicitly because it is the most likely failure, and this log is public.
           if [ -z "${KEYSTORE_B64:-}" ] || [ -z "${STORE_PASSWORD:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
-            echo "Android signing secrets are not configured: set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_PASSWORD on the android-release environment." >&2
+            echo "Android signing secrets are not configured: set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_PASSWORD on the android-staging or android-prod environment." >&2
             exit 1
           fi
 
